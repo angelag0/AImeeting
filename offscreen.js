@@ -1,0 +1,564 @@
+// ============================================================
+// offscreen.js — V4 總指揮（在 offscreen document 中執行）
+// ============================================================
+// V4 的核心架構決策：錄音、轉檔、上傳、轉錄、合併「全部」在這裡完成。
+// offscreen document（USER_MEDIA reason）沒有生命週期限制，不像
+// service worker 會被 30 秒閒置回收——這根治了 V3「轉錄到一半背景
+// 程式被回收、整場錄音蒸發」的致命問題。
+//
+// 音訊備援：所有段落的 PCM 都保留在這裡，直到逐字稿全部成功才釋放。
+// 任何失敗都可以「只重跑失敗的段落」或「下載錄音檔」。
+//
+// 與 background 的通訊全部經 chrome.runtime 訊息（offscreen 不能直接
+// 用 storage / badge / downloads，一律由 background 代理）。
+// ============================================================
+
+// ------------------------------------------------------------
+// 模組狀態
+// ------------------------------------------------------------
+
+let recorder = null;                     // RecorderLib.DualRecorder
+let settings = null;                     // { apiKey, model }
+let convertChain = Promise.resolve();    // 轉檔序列化（一次只解一段，記憶體有界）
+let segments = { me: [], others: [] };   // [{ index, pcmBlob, samples, maxAbs }]
+let recordingWarnings = [];              // 錄音期間累積的警告
+let units = [];                          // 轉錄單位（軌 × 分組）
+let pipelineRunning = false;
+let stopRequested = false;
+let recordingDurationSec = 0;
+let downloadUrls = [];                   // 已建立的 blob URL，下載完成後 revoke
+
+const WHOLE_TRACK_MAX_SEC = 45 * 60;     // 總長 ≤45 分鐘：整軌一個請求（與會者 A/B 一致性最好）
+const UNIT_TARGET_SEC = 20 * 60;         // 超過 45 分鐘：以 20 分鐘為單位分段轉錄
+const TRACK_SILENT_PEAK = 0.01;          // 整軌最大振幅低於此值 → 視為錄到無聲
+
+// VAD 靜音剪除：長靜音送給模型會產生「幻聽」（模型憑空編出發言，
+// 「多聽少說」的麥克風軌尤其嚴重），所以只把有聲區間送去轉錄。
+const VAD_SPEECH_RMS = 0.005;            // 0.5 秒框的 RMS 高於此值視為有聲（約 -46dBFS）
+const VAD_PAD_SEC = 1.5;                 // 有聲區間前後保留的緩衝
+const VAD_MIN_GAP_SEC = 30;              // 只剪除 30 秒以上的靜音；短暫停頓完整保留
+
+LogLib.init('offscreen', entries => sendToBackground({ type: 'debug-log', entries }));
+
+// ------------------------------------------------------------
+// 訊息路由
+// ------------------------------------------------------------
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || message.target !== 'offscreen') return false;
+
+  switch (message.type) {
+    case 'start':
+      handleStart(message)
+        .then(() => sendResponse({ success: true }))
+        .catch(err => sendResponse({ success: false, error: err.message }));
+      return true;
+
+    case 'stop':
+      // 已在停止流程中（例如 tab-ended 自動停止與手動停止同時發生）：
+      // 回成功，不要回「沒有錄音」的假錯誤嚇使用者
+      if (stopRequested) {
+        sendResponse({ success: true });
+        return false;
+      }
+      if (!recorder || !recorder.active) {
+        sendResponse({ success: false, error: '目前沒有進行中的錄音。' });
+        return false;
+      }
+      sendResponse({ success: true });
+      stopAndProcess('manual');
+      return false;
+
+    case 'retry':
+      if (pipelineRunning) {
+        sendResponse({ success: false, error: '正在處理中，請稍候。' });
+        return false;
+      }
+      // units 意外是空的但音訊還在（極端錯誤路徑）：重建分組再跑
+      if (units.length === 0 && (trackSamples('me') + trackSamples('others')) > 0) {
+        buildUnits();
+      }
+      if (units.length === 0) {
+        sendResponse({ success: false, error: '沒有可重試的項目。' });
+        return false;
+      }
+      settings = message.settings || settings;
+      sendResponse({ success: true });
+      // 全部單位都已完成時，runPipeline 會直接重新送出成功結果
+      //（涵蓋「逐字稿做好了但完成訊息沒送達」的情況）
+      runPipeline().catch(err => {
+        sendToBackground({
+          type: 'pipeline-error',
+          error: '處理時發生錯誤：' + err.message,
+          canRetry: units.length > 0
+        });
+      });
+      return false;
+
+    case 'prepare-download': {
+      const files = prepareDownload();
+      if (files.length === 0) {
+        sendResponse({ success: false, error: '沒有可下載的錄音資料。' });
+      } else {
+        sendResponse({ success: true, files });
+      }
+      return false;
+    }
+
+    case 'revoke-download':
+      for (const url of downloadUrls) {
+        try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+      }
+      downloadUrls = [];
+      sendResponse({ success: true });
+      return false;
+  }
+
+  return false;
+});
+
+function sendToBackground(payload) {
+  chrome.runtime.sendMessage({ target: 'background', ...payload }).catch(() => {});
+}
+
+function progress(detail) {
+  sendToBackground({ type: 'progress', detail });
+}
+
+// ------------------------------------------------------------
+// 開始錄音
+// ------------------------------------------------------------
+
+async function handleStart({ streamId, micDeviceId, settings: s }) {
+  if (recorder && recorder.active) {
+    throw new Error('已在錄音中，請勿重複啟動。');
+  }
+  if (pipelineRunning) {
+    throw new Error('上一場的逐字稿還在處理中。');
+  }
+  if (units.some(u => u.status !== 'done')) {
+    throw new Error('上一場還有未完成的逐字稿，請先按「重試」完成或按「放棄」。');
+  }
+
+  settings = s;
+  LogLib.info(`開始錄音：模型 ${s.model}，麥克風 ${micDeviceId ? '指定裝置' : '系統預設'}`);
+  segments = { me: [], others: [] };
+  recordingWarnings = [];
+  units = [];
+  convertChain = Promise.resolve();
+  stopRequested = false;
+  recordingDurationSec = 0;
+  for (const url of downloadUrls) {
+    try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+  }
+  downloadUrls = [];
+
+  recorder = new RecorderLib.DualRecorder({
+    streamId,
+    micDeviceId,
+    onEvent: onRecorderEvent
+  });
+  await recorder.start();
+
+  // 啟動階段產生的警告（例如「指定麥克風失效、改用預設」）發生在
+  // background 把狀態寫成 recording 之前，會被吞掉——延遲重送一次
+  if (recordingWarnings.length > 0) {
+    const w = recordingWarnings[recordingWarnings.length - 1];
+    setTimeout(() => {
+      sendToBackground({ type: 'recording-warning', code: 'startup', message: w });
+    }, 1500);
+  }
+}
+
+function onRecorderEvent(type, payload) {
+  switch (type) {
+    case 'segment':
+      // 轉檔序列化：一次只解一段，順序即到達順序
+      convertChain = convertChain.then(async () => {
+        try {
+          const res = await AudioLib.webmToPcm(payload.blob);
+          if (res) {
+            segments[payload.track].push({
+              index: payload.index,
+              pcmBlob: res.pcmBlob,
+              samples: res.samples,
+              maxAbs: res.maxAbs,
+              frameRms: res.frameRms
+            });
+            LogLib.info(`段落轉檔完成：${payload.track} #${payload.index}，${Math.round(res.samples / AudioLib.SAMPLE_RATE)} 秒，峰值 ${res.maxAbs.toFixed(3)}`);
+          } else if (payload.durationMs > 0) {
+            // 空白段（錄音器整段沒吐資料）：也要補等長靜音，時間軸才不會前移
+            const silSamples = Math.round(AudioLib.SAMPLE_RATE * payload.durationMs / 1000);
+            segments[payload.track].push({
+              index: payload.index,
+              pcmBlob: new Blob([new Int16Array(silSamples).buffer]),
+              samples: silSamples,
+              maxAbs: 0
+            });
+          }
+        } catch (e) {
+          // 轉檔失敗：補等長靜音，該軌之後的時間戳才不會整體前移、
+          // 與另一軌錯位（durationMs 由錄音器計時提供）
+          const silSamples = Math.round(AudioLib.SAMPLE_RATE * (payload.durationMs || 0) / 1000);
+          if (silSamples > 0) {
+            segments[payload.track].push({
+              index: payload.index,
+              pcmBlob: new Blob([new Int16Array(silSamples).buffer]),
+              samples: silSamples,
+              maxAbs: 0
+            });
+          }
+          recordingWarnings.push(
+            `「${payload.track === 'me' ? '我' : '其他與會者'}」的第 ${payload.index + 1} 段錄音轉檔失敗，該段內容遺失（已以靜音代替，時間軸不受影響）。`
+          );
+        }
+      });
+      break;
+
+    case 'gap':
+      // 麥克風斷線的空缺：補等長靜音，讓兩軌時間對得起來
+      convertChain = convertChain.then(() => {
+        const gapSamples = Math.round(AudioLib.SAMPLE_RATE * payload.ms / 1000);
+        if (gapSamples > 0) {
+          segments[payload.track].push({
+            index: -1,
+            pcmBlob: new Blob([new Int16Array(gapSamples).buffer]),
+            samples: gapSamples,
+            maxAbs: 0
+          });
+        }
+      });
+      break;
+
+    case 'warning':
+      recordingWarnings.push(payload.message);
+      sendToBackground({ type: 'recording-warning', code: payload.code, message: payload.message });
+      break;
+
+    case 'mic-active':
+      sendToBackground({ type: 'recording-warning-cleared' });
+      break;
+
+    case 'tab-ended':
+      recordingWarnings.push('Meet 分頁被關閉，已自動結束錄音。');
+      sendToBackground({ type: 'auto-stopped' });
+      stopAndProcess('tab-ended');
+      break;
+  }
+}
+
+// ------------------------------------------------------------
+// 停止錄音 → 轉檔收尾 → 進入轉錄管線
+// ------------------------------------------------------------
+
+async function stopAndProcess(reason) {
+  if (stopRequested) return;
+  stopRequested = true;
+
+  try {
+    progress('正在停止錄音並整理最後一段音訊…');
+    await recorder.stopAll();
+    await convertChain; // 等所有段落轉檔完成
+
+    const meSamples = trackSamples('me');
+    const otSamples = trackSamples('others');
+    recordingDurationSec = Math.round(Math.max(meSamples, otSamples) / AudioLib.SAMPLE_RATE);
+    LogLib.info(
+      `停止錄音（${reason}）：我 ${fmtSec(meSamples / AudioLib.SAMPLE_RATE)}（峰值 ${trackPeak('me').toFixed(3)}），`
+      + `其他 ${fmtSec(otSamples / AudioLib.SAMPLE_RATE)}（峰值 ${trackPeak('others').toFixed(3)}）`
+    );
+
+    if (meSamples === 0 && otSamples === 0) {
+      sendToBackground({
+        type: 'pipeline-error',
+        error: '兩條音軌都是空的，沒有錄到任何聲音。',
+        canRetry: false
+      });
+      return;
+    }
+
+    // 靜音體檢（對付「錄到壞掉的麥克風」）
+    if (meSamples === 0 || trackPeak('me') < TRACK_SILENT_PEAK) {
+      recordingWarnings.push('「我」的音軌整場幾乎無聲——你的發言可能沒有被錄到，請檢查 Windows 預設麥克風或本工具「設定 → 麥克風」。');
+    }
+    if (otSamples === 0 || trackPeak('others') < TRACK_SILENT_PEAK) {
+      recordingWarnings.push('「其他與會者」的音軌整場幾乎無聲——請確認開始錄音時停留在正確的 Meet 分頁。');
+    }
+
+    buildUnits();
+    await runPipeline();
+  } catch (err) {
+    sendToBackground({
+      type: 'pipeline-error',
+      error: '停止錄音時發生錯誤：' + err.message,
+      // 只要還有音訊就可以重試（retry 會自動重建分組）
+      canRetry: units.length > 0 || (trackSamples('me') + trackSamples('others')) > 0
+    });
+  }
+}
+
+function trackSamples(track) {
+  return segments[track].reduce((a, s) => a + s.samples, 0);
+}
+
+function trackPeak(track) {
+  return segments[track].reduce((a, s) => Math.max(a, s.maxAbs), 0);
+}
+
+// ------------------------------------------------------------
+// 分組：剪除長靜音（VAD）後，把有聲音訊組成轉錄單位（單一程式路徑）
+// ------------------------------------------------------------
+
+function fmtSec(sec) {
+  const s = Math.round(sec);
+  return s >= 60 ? `${Math.floor(s / 60)} 分 ${s % 60} 秒` : `${s} 秒`;
+}
+
+function buildUnits() {
+  units = [];
+  const SR = AudioLib.SAMPLE_RATE;
+
+  // 「我」軌排前面：合併時同一秒的發言，「我」會排在其他人之前（穩定排序）
+  for (const track of ['me', 'others']) {
+    const segs = segments[track];
+    const totalSamples = segs.reduce((a, s) => a + s.samples, 0);
+    if (totalSamples === 0) continue;
+
+    // 1. 找出有聲區間，只剪掉 30 秒以上的長靜音（幻聽的主因）
+    const intervals = AudioLib.speechIntervals(segs, VAD_SPEECH_RMS);
+    const regions = AudioLib.planKeepRegions(
+      intervals,
+      Math.round(VAD_PAD_SEC * SR),
+      Math.round(VAD_MIN_GAP_SEC * SR),
+      totalSamples
+    );
+
+    if (regions.length === 0) {
+      // 整軌無聲：完全不送轉錄（送了只會得到幻聽）；
+      // stopAndProcess 的靜音體檢已經對這種情況發出警告
+      LogLib.warn(`VAD：「${track}」軌 ${fmtSec(totalSamples / SR)} 全程無聲，不送轉錄`);
+      continue;
+    }
+
+    // 2. 把保留區間切成 ≤10 分鐘的片段（濃縮音訊），
+    //    並記錄「濃縮秒 → 原始秒」對照表，合併時把時間戳還原
+    const keptSamples = regions.reduce((a, r) => a + (r.end - r.start), 0);
+    LogLib.info(
+      `VAD：「${track}」軌 ${fmtSec(totalSamples / SR)} → 保留 ${regions.length} 個有聲區間`
+      + `共 ${fmtSec(keptSamples / SR)}（剪除靜音 ${fmtSec((totalSamples - keptSamples) / SR)}）`
+    );
+
+    const CHUNK_SAMPLES = 10 * 60 * SR;
+    const pieces = [];   // { pcmParts, samples }
+    const cutMap = [];   // { c: 濃縮秒, o: 原始秒 }
+    let condSamples = 0;
+    for (const r of regions) {
+      cutMap.push({ c: condSamples / SR, o: r.start / SR });
+      for (let s = r.start; s < r.end; s += CHUNK_SAMPLES) {
+        const e = Math.min(r.end, s + CHUNK_SAMPLES);
+        pieces.push({ pcmParts: AudioLib.slicePcmRange(segs, s, e), samples: e - s });
+        condSamples += e - s;
+      }
+    }
+
+    // 3. 依「濃縮後」長度分組（沿用原本的整軌／20 分鐘邏輯）
+    const totalSec = condSamples / SR;
+    let groups;
+    if (totalSec <= WHOLE_TRACK_MAX_SEC) {
+      groups = [pieces];
+    } else {
+      groups = [];
+      let cur = [];
+      let curSamples = 0;
+      for (const p of pieces) {
+        cur.push(p);
+        curSamples += p.samples;
+        if (curSamples >= UNIT_TARGET_SEC * SR) {
+          groups.push(cur);
+          cur = [];
+          curSamples = 0;
+        }
+      }
+      if (cur.length > 0) groups.push(cur);
+    }
+
+    let offsetSamples = 0;
+    groups.forEach((g, i) => {
+      const gSamples = g.reduce((a, p) => a + p.samples, 0);
+      units.push({
+        track,
+        unitIndex: i,
+        unitCount: groups.length,
+        offsetSec: offsetSamples / SR,   // 濃縮座標；合併時經 cutMap 還原
+        cutMap,
+        wavBlob: AudioLib.buildWavBlob(g.flatMap(p => p.pcmParts), gSamples),
+        status: 'pending',   // pending | done | failed
+        fileUri: null,
+        fileName: null,
+        text: null,
+        truncated: false,
+        error: null
+      });
+      offsetSamples += gSamples;
+    });
+  }
+}
+
+// ------------------------------------------------------------
+// 轉錄管線（依序處理每個單位；失敗即中斷，可只重跑未完成的）
+// ------------------------------------------------------------
+
+async function runPipeline() {
+  if (pipelineRunning) return;
+  pipelineRunning = true;
+
+  try {
+    await runPipelineInner();
+  } catch (e) {
+    // 最外層兜底：任何未預期的例外都要回報，否則狀態會永遠卡在「處理中」
+    sendToBackground({
+      type: 'pipeline-error',
+      error: '處理逐字稿時發生錯誤：' + e.message,
+      canRetry: units.length > 0
+    });
+  } finally {
+    pipelineRunning = false;
+  }
+}
+
+async function runPipelineInner() {
+  const total = units.length;
+
+    for (const u of units) {
+      if (u.status === 'done') continue;
+
+      const trackName = u.track === 'me' ? '你的聲音' : '其他與會者';
+      const stepName = u.unitCount > 1
+        ? `${trackName}（第 ${u.unitIndex + 1}/${u.unitCount} 段）`
+        : trackName;
+      const stepNo = `[${units.filter(x => x.status === 'done').length + 1}/${total}] `;
+
+      try {
+        if (!u.fileUri) {
+          progress(`${stepNo}正在上傳：${stepName}…`);
+          const { fileUri, fileName } = await GeminiLib.withRetry(
+            () => GeminiLib.uploadWav(settings.apiKey, u.wavBlob, `meet_${u.track}_${u.unitIndex}`),
+            (m) => progress(`${stepNo}${stepName}：${m}`)
+          );
+          u.fileUri = fileUri;
+          u.fileName = fileName;
+        }
+
+        progress(`${stepNo}正在轉錄：${stepName}…（約 1-3 分鐘）`);
+        const prompt = GeminiLib.buildPrompt(u.track, u.unitCount > 1);
+        const { text, truncated } = await GeminiLib.withRetry(
+          () => GeminiLib.transcribeUnit(settings.apiKey, settings.model, u.fileUri, prompt),
+          (m) => progress(`${stepNo}${stepName}：${m}`)
+        );
+
+        u.text = text;
+        u.truncated = truncated;
+        u.status = 'done';
+        u.error = null;
+        LogLib.info(`轉錄完成：${stepName}，${text.length} 字${truncated ? '（達輸出上限，可能被截斷）' : ''}`);
+        GeminiLib.deleteFileQuiet(settings.apiKey, u.fileName);
+        u.fileName = null;
+      } catch (e) {
+        u.status = 'failed';
+        u.error = e.message;
+        LogLib.error(`轉錄失敗：${stepName}，HTTP ${e.status || '網路/其他'}：${e.apiMessage || e.message}`);
+        // 檔案不存在/沒權限時，重試要重新上傳
+        if (e.status === 404 || e.status === 403) u.fileUri = null;
+        break; // 後面的單位大概也會失敗（額度/網路），留給「重試」
+      }
+    }
+
+  const unfinished = units.filter(u => u.status !== 'done');
+  if (unfinished.length === 0) {
+    await finishSuccess();
+  } else {
+    const firstErr = unfinished.find(u => u.error);
+    sendToBackground({
+      type: 'pipeline-error',
+      error: (firstErr ? firstErr.error : '轉錄未完成。')
+        + `（還有 ${unfinished.length} 個段落未完成，音訊都還在，可按「重試」續跑或「下載錄音檔」保存）`,
+      canRetry: true
+    });
+  }
+}
+
+async function finishSuccess() {
+  progress('正在合併逐字稿…');
+
+  const merged = MergeLib.mergeUnits(units.map(u => ({
+    track: u.track,
+    defaultLabel: u.track === 'me' ? '我' : '與會者 A',
+    offsetSec: u.offsetSec,
+    unitIndex: u.unitIndex,
+    unitCount: u.unitCount,
+    text: u.text,
+    cutMap: u.cutMap
+  })));
+
+  const warnings = [...recordingWarnings];
+  if (units.some(u => u.truncated)) {
+    warnings.push('部分段落的逐字稿達到模型輸出上限，結尾可能被截斷。');
+  }
+  if (merged.fallbackCount > 0) {
+    warnings.push(`有 ${merged.fallbackCount} 段逐字稿無法解析時間戳，已以原文照錄附在結尾。`);
+  }
+
+  // 完成訊息必須「收到 background 的確認」才算送達——
+  // 音訊在確認之前不釋放，訊息遺失時可用「重試」重新送出結果
+  const payload = {
+    target: 'background',
+    type: 'pipeline-done',
+    transcript: merged.text || '（沒有辨識到任何發言）',
+    warnings,
+    durationSec: recordingDurationSec
+  };
+
+  let acked = false;
+  for (let i = 0; i < 5 && !acked; i++) {
+    try {
+      const res = await chrome.runtime.sendMessage(payload);
+      acked = !!(res && res.ok);
+    } catch (e) { /* SW 可能正在喚醒，稍後重送 */ }
+    if (!acked) await new Promise(r => setTimeout(r, 2000));
+  }
+
+  LogLib.info(`逐字稿完成：${(merged.text || '').length} 字，送達確認 ${acked ? '成功' : '失敗（資料保留，可重試）'}`);
+  LogLib.flush(); // 本文件即將被 background 關閉，立刻送出最後一批 log
+
+  if (acked) {
+    // 確認送達，釋放所有音訊（background 隨後會關閉本文件）
+    segments = { me: [], others: [] };
+    units = [];
+  }
+  // 沒送達：資料全部保留。background 的看門狗會把狀態轉成可重試，
+  // 使用者按「重試」時 runPipeline 會發現全部單位已完成、直接重送結果。
+}
+
+// ------------------------------------------------------------
+// 錄音檔下載（失敗時的保險）：兩軌各組成一個 WAV
+// ------------------------------------------------------------
+
+function prepareDownload() {
+  const files = [];
+  const date = new Date();
+  const stamp = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+
+  for (const track of ['me', 'others']) {
+    const segs = segments[track];
+    const total = segs.reduce((a, s) => a + s.samples, 0);
+    if (total === 0) continue;
+    const blob = AudioLib.buildWavBlob(segs.map(s => s.pcmBlob), total);
+    const url = URL.createObjectURL(blob);
+    downloadUrls.push(url);
+    files.push({
+      url,
+      filename: `Meet錄音_${track === 'me' ? '我的聲音' : '其他與會者'}_${stamp}.wav`
+    });
+  }
+  return files;
+}

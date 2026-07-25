@@ -1,0 +1,24 @@
+# CI：語法檢查 + 純函式測試（push 到 GitHub 後自動生效；本機無影響）
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: 語法檢查
+        run: |
+          for f in *.js lib/*.js tests/*.js; do
+            node --check "$f"
+          done
+      - name: 純函式測試
+        run: node tests/pure-functions.test.js
+      - name: manifest.json 格式檢查
+        run: node -e "JSON.parse(require('fs').readFileSync('manifest.json','utf8')); console.log('manifest OK')"

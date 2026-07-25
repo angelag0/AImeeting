@@ -1,0 +1,583 @@
+﻿// ============================================================
+// background.js — V4 Service Worker 薄協調層
+// ============================================================
+// V4 的 service worker「不再」碰音訊與 Gemini API（那些都在 offscreen
+// document 裡，不受 30 秒閒置回收影響）。這裡只負責：
+// 1. 狀態機：唯一寫入者。所有寫入都經過同一條序列化佇列（mutateState），
+//    避免並發訊息互相蓋寫；每次變更完整落地 chrome.storage.session，
+//    SW 被回收再喚醒也能還原（包含「錄音中」）。
+// 2. tabCapture 的 streamId 取得與 Meet 分頁檢查
+// 3. offscreen document 生命週期
+// 4. 工具列 badge、防睡眠（power）、檔案下載（downloads）
+// 5. 逐字稿歷史（storage.local，保留最近 10 場）
+// 6. 看門狗：處理中超過 20 分鐘毫無進度 → 轉成可重試的錯誤，
+//    使用者永遠有路可走（重試或下載錄音檔）
+// ============================================================
+
+importScripts('lib/logger.js');
+
+const DEFAULT_STATE = {
+  status: 'idle',        // idle | recording | processing | done | error
+  startTime: null,       // 錄音開始時間（popup 計時器用）
+  detail: null,          // 處理中的進度說明
+  warning: null,         // 錄音中的即時警告（麥克風無聲等）
+  transcript: null,      // 完成時的逐字稿
+  warnings: [],          // 完成時的警告清單
+  durationSec: null,
+  error: null,
+  canRetry: false,
+  updatedAt: null        // 最後一次狀態變更時間（看門狗用）
+};
+
+const HISTORY_LIMIT = 10;
+const PROCESSING_STALL_MS = 20 * 60 * 1000; // 處理中 20 分鐘無進度視為卡住
+const DEFAULT_MODEL = 'gemini-flash-latest'; // 自動指向最新版 Flash：503（伺服器過載）機率遠低於 Pro 系列
+const DEBUG_LOG_LIMIT = 1200;               // 除錯記錄環形緩衝（storage.local）
+
+// ------------------------------------------------------------
+// 除錯記錄：所有情境的 log 都匯集到這裡寫入 storage.local，
+// popup 的「🐞 下載除錯記錄」會把它匯出成 txt（跨機器測試用）
+// ------------------------------------------------------------
+
+function appendDebugLog(entries) {
+  if (!entries || entries.length === 0) return;
+  serialized(async () => {
+    const saved = await chrome.storage.local.get(['debugLog']);
+    const log = (saved.debugLog || []).concat(entries);
+    await chrome.storage.local.set({ debugLog: log.slice(-DEBUG_LOG_LIMIT) });
+  }).catch(() => {});
+}
+
+LogLib.init('background', appendDebugLog);
+
+// ------------------------------------------------------------
+// 狀態存取：所有讀-改-寫都走同一條佇列，杜絕互相蓋寫
+// ------------------------------------------------------------
+
+let stateChain = Promise.resolve();
+
+/** 把工作排進序列化佇列（狀態與 pendingDownloads 的讀改寫都用它） */
+function serialized(fn) {
+  const p = stateChain.then(fn);
+  stateChain = p.then(() => {}, () => {});
+  return p;
+}
+
+async function readStateRaw() {
+  const saved = await chrome.storage.session.get(['state']);
+  return { ...DEFAULT_STATE, ...(saved.state || {}) };
+}
+
+/**
+ * 原子地變更狀態：fn 收到目前狀態，回傳 patch（或 null 表示不變更）。
+ * fn 可以是 async（例如需要查 offscreen 是否存活再決定）。
+ */
+function mutateState(fn) {
+  return serialized(async () => {
+    const state = await readStateRaw();
+    const patch = await fn(state);
+    if (!patch) {
+      applyBadge(state);
+      applyKeepAwake(state);
+      return state;
+    }
+    const next = { ...state, ...patch, updatedAt: Date.now() };
+    if (next.status !== state.status) {
+      LogLib.info(`狀態：${state.status} → ${next.status}${next.error ? `（${next.error}）` : ''}`);
+    }
+    await chrome.storage.session.set({ state: next });
+    applyBadge(next);
+    applyKeepAwake(next);
+    chrome.runtime.sendMessage({ target: 'popup', type: 'stateUpdate', state: next }).catch(() => {});
+    return next;
+  });
+}
+
+function writeState(patch) {
+  return mutateState(() => patch);
+}
+
+/**
+ * SW 每次喚醒都對帳一次：
+ * - offscreen 死了但狀態卡在錄音/處理中 → 轉錯誤（無法恢復）
+ * - 處理中超過 20 分鐘沒有任何進度 → 轉成可重試的錯誤（看門狗）
+ * 「檢查與寫入」都在佇列內原子完成，不會把剛寫入的 done 蓋掉。
+ */
+function reconcileState() {
+  return mutateState(async (state) => {
+    if (state.status !== 'recording' && state.status !== 'processing') return null;
+
+    const alive = await offscreenExists();
+    if (!alive) {
+      return {
+        status: 'error',
+        error: '錄音程序已中斷（瀏覽器或擴充功能可能重新啟動過），這場錄音無法恢復。',
+        canRetry: false,
+        startTime: null,
+        detail: null,
+        warning: null
+      };
+    }
+    if (state.status === 'processing' && state.updatedAt &&
+        Date.now() - state.updatedAt > PROCESSING_STALL_MS) {
+      return {
+        status: 'error',
+        error: '處理似乎卡住了（超過 20 分鐘沒有進度）。錄音資料還在，可按「重試」續跑，或「下載錄音檔」保存。',
+        canRetry: true,
+        detail: null
+      };
+    }
+    return null;
+  });
+}
+
+function applyBadge(state) {
+  let text = '';
+  let color = '#64748b';
+  if (state.status === 'recording') {
+    text = state.warning ? 'REC!' : 'REC';
+    color = state.warning ? '#f59e0b' : '#dc2626';
+  } else if (state.status === 'processing') {
+    text = '…';
+    color = '#3b82f6';
+  } else if (state.status === 'error') {
+    text = '!';
+    color = '#dc2626';
+  }
+  chrome.action.setBadgeText({ text });
+  chrome.action.setBadgeBackgroundColor({ color });
+}
+
+function applyKeepAwake(state) {
+  // 錄音/處理期間防止系統睡眠（睡眠會毀掉錄音）
+  if (state.status === 'recording' || state.status === 'processing') {
+    chrome.power.requestKeepAwake('system');
+  } else {
+    chrome.power.releaseKeepAwake();
+  }
+}
+
+// SW 每次被喚醒（含瀏覽器啟動）都會執行到這裡：對帳 badge 與狀態
+reconcileState().catch(() => {});
+chrome.runtime.onStartup.addListener(() => { reconcileState().catch(() => {}); });
+
+// ------------------------------------------------------------
+// Offscreen document 管理
+// ------------------------------------------------------------
+
+async function offscreenExists() {
+  const contexts = await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] });
+  return contexts.length > 0;
+}
+
+async function ensureOffscreen() {
+  if (await offscreenExists()) return;
+  await chrome.offscreen.createDocument({
+    url: 'offscreen.html',
+    // 只用 USER_MEDIA：這個 reason 沒有生命週期限制；
+    // 不加 AUDIO_PLAYBACK 以免被它的「無聲 30 秒即關閉」規則波及
+    reasons: ['USER_MEDIA'],
+    justification: '雙軌錄製會議音訊（麥克風＋分頁），並在背景完成轉檔與轉錄'
+  });
+}
+
+async function closeOffscreen() {
+  try { await chrome.offscreen.closeDocument(); } catch (e) { /* 不存在就算了 */ }
+}
+
+// ------------------------------------------------------------
+// 訊息路由（每個指令都包了 catch，保證一定會回覆 popup）
+// ------------------------------------------------------------
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || message.target !== 'background') return false;
+
+  const respond = (promise) => {
+    promise
+      .then(sendResponse)
+      .catch(err => sendResponse({ success: false, error: err.message || String(err) }));
+  };
+
+  // ---- 來自 popup 的指令 ----
+  switch (message.action) {
+    case 'getState':
+      respond(reconcileState().then(state => ({ state })));
+      return true;
+    case 'startRecording':
+      respond(handleStart());
+      return true;
+    case 'stopRecording':
+      respond(handleStop());
+      return true;
+    case 'retryFailed':
+      respond(handleRetry());
+      return true;
+    case 'downloadRecording':
+      respond(handleDownloadRecording());
+      return true;
+    case 'discardError':
+      respond(handleDiscard());
+      return true;
+  }
+
+  // ---- 來自 offscreen 的事件 ----
+  switch (message.type) {
+    case 'debug-log':
+      appendDebugLog(message.entries || []);
+      return false;
+
+    case 'progress':
+      // 進度全部進除錯記錄——429/503 的自動重試訊息都在這裡，
+      // 事後查「為什麼跑那麼久」全靠它
+      LogLib.info('進度：' + message.detail);
+      // 只在錄音/處理中接受進度；晚到的進度不可以把 done/error 蓋掉
+      mutateState(s =>
+        (s.status === 'recording' || s.status === 'processing')
+          ? { status: 'processing', detail: message.detail, startTime: null }
+          : null
+      );
+      return false;
+
+    case 'recording-warning':
+      LogLib.warn('錄音警告：' + message.message);
+      mutateState(s => s.status === 'recording' ? { warning: message.message } : null);
+      return false;
+
+    case 'recording-warning-cleared':
+      mutateState(s => s.warning ? { warning: null } : null);
+      return false;
+
+    case 'auto-stopped':
+      mutateState(s => s.status === 'recording'
+        ? { status: 'processing', detail: 'Meet 分頁已關閉，自動整理錄音中…', startTime: null }
+        : null
+      );
+      return false;
+
+    case 'pipeline-done':
+      // offscreen 會等這個回覆（ack）才釋放音訊——一定要 sendResponse。
+      // 關閉 offscreen 放在回覆之後、且經過狀態守衛（見 closeOffscreenAfterDone）
+      onPipelineDone(message)
+        .then(() => { sendResponse({ ok: true }); closeOffscreenAfterDone(); })
+        .catch(() => sendResponse({ ok: false }));
+      return true;
+
+    case 'pipeline-error':
+      LogLib.error('管線錯誤：' + message.error + (message.canRetry ? '（可重試）' : '（不可重試）'));
+      onPipelineError(message);
+      return false;
+  }
+
+  return false;
+});
+
+// ------------------------------------------------------------
+// 指令處理
+// ------------------------------------------------------------
+
+let startInProgress = false; // 防止快速雙擊「開始」產生兩個並發啟動
+
+async function handleStart() {
+  if (startInProgress) {
+    return { success: false, error: '正在啟動中，請稍候。' };
+  }
+  startInProgress = true;
+  try {
+    const state = await reconcileState();
+    if (state.status === 'recording' || state.status === 'processing') {
+      return {
+        success: false,
+        error: '已經在錄音或處理中了。若要查看進度，關閉這個視窗再點一次圖示即可。',
+        state
+      };
+    }
+    if (state.status === 'error' && state.canRetry) {
+      return {
+        success: false,
+        error: '上一場的錄音還在等待處理。請先按「重試」完成它，或按「放棄」清除後再開始新錄音。',
+        state
+      };
+    }
+
+    // 檢查目前分頁是不是 Google Meet
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    if (!tab || !tab.url || !tab.url.startsWith('https://meet.google.com/')) {
+      return { success: false, error: '請先切換到 Google Meet 的會議分頁，再按「開始錄製」。', state };
+    }
+
+    // 讀取設定
+    const settings = await chrome.storage.local.get(['apiKey', 'modelName', 'micDeviceId']);
+    if (!settings.apiKey) {
+      return { success: false, error: '請先在「設定」中輸入 Gemini API Key。', state };
+    }
+    const model = settings.modelName || DEFAULT_MODEL;
+    LogLib.info(`開始錄音指令：模型 ${model}，Chrome ${(navigator.userAgent.match(/Chrome\/[\d.]+/) || ['?'])[0]}`);
+
+    // 舊的 offscreen（上一場已結束）先關掉，確保乾淨開場
+    if (await offscreenExists()) await closeOffscreen();
+
+    const streamId = await chrome.tabCapture.getMediaStreamId({ targetTabId: tab.id });
+
+    await ensureOffscreen();
+    let result = null;
+    try {
+      result = await chrome.runtime.sendMessage({
+        target: 'offscreen',
+        type: 'start',
+        streamId,
+        micDeviceId: settings.micDeviceId || null,
+        settings: { apiKey: settings.apiKey, model }
+      });
+    } catch (e) {
+      result = { success: false, error: '無法聯繫錄音程序：' + e.message };
+    }
+
+    if (!result || !result.success) {
+      await closeOffscreen(); // 確保 Meet 分頁不會卡在靜音、資源全釋放
+      return { success: false, error: (result && result.error) || '啟動錄音失敗。', state };
+    }
+
+    const newState = await writeState({
+      ...DEFAULT_STATE,
+      status: 'recording',
+      startTime: Date.now()
+    });
+    return { success: true, state: newState };
+
+  } catch (err) {
+    await closeOffscreen();
+    const state = await readStateRaw();
+    return { success: false, error: err.message, state };
+  } finally {
+    startInProgress = false;
+  }
+}
+
+async function handleStop() {
+  const state = await reconcileState();
+  if (state.status === 'processing') {
+    // 可能是 tab-ended 已自動停止：不是錯誤，直接回報現況
+    return { success: true, state };
+  }
+  if (state.status !== 'recording') {
+    return { success: false, error: '目前沒有進行中的錄音。', state };
+  }
+
+  let result = null;
+  try {
+    result = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'stop' });
+  } catch (e) { /* result 保持 null */ }
+
+  if (!result || !result.success) {
+    // 先重新確認狀態：若已轉為 processing（自動停止趕在前面），一切正常
+    const s = await mutateState(cur => cur.status === 'recording'
+      ? {
+          status: 'error',
+          error: (result && result.error) || '無法聯繫錄音程序，錄音可能已中斷。',
+          canRetry: false,
+          startTime: null
+        }
+      : null
+    );
+    if (s.status === 'processing' || s.status === 'done') {
+      return { success: true, state: s };
+    }
+    return { success: false, error: s.error, state: s };
+  }
+
+  const s = await mutateState(cur => cur.status === 'recording'
+    ? { status: 'processing', detail: '正在停止錄音並整理音訊…', startTime: null }
+    : null
+  );
+  return { success: true, state: s };
+}
+
+async function handleRetry() {
+  const state = await readStateRaw();
+  if (state.status !== 'error' || !state.canRetry) {
+    return { success: false, error: '目前沒有可重試的項目。', state };
+  }
+  if (!(await offscreenExists())) {
+    const s = await writeState({
+      status: 'error',
+      error: '錄音資料已不在（瀏覽器可能重新啟動過），無法重試。',
+      canRetry: false
+    });
+    return { success: false, error: s.error, state: s };
+  }
+
+  // 重新讀設定：使用者可能剛改好 API Key 或模型
+  const settings = await chrome.storage.local.get(['apiKey', 'modelName']);
+  let result = null;
+  try {
+    result = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: 'retry',
+      settings: { apiKey: settings.apiKey, model: settings.modelName || DEFAULT_MODEL }
+    });
+  } catch (e) { /* result 保持 null */ }
+
+  if (!result || !result.success) {
+    return { success: false, error: (result && result.error) || '重試失敗。', state };
+  }
+  // 加狀態守衛：極端情況下結果可能已經送達（done），不要蓋回 processing
+  const s = await mutateState(cur => cur.status === 'error'
+    ? { status: 'processing', detail: '重新處理中…', error: null }
+    : null
+  );
+  return { success: true, state: s };
+}
+
+async function handleDiscard() {
+  // 檢查與清除放在同一次 mutateState 內原子完成：
+  // 只有「錯誤」狀態才能放棄——錄音中/處理中絕對不能一鍵銷毀
+  let rejection = null;
+  const s = await mutateState(async (state) => {
+    if (state.status !== 'error') {
+      rejection = state.status === 'recording' || state.status === 'processing'
+        ? '目前正在錄音或處理中，不能放棄。'
+        : '目前沒有可放棄的項目。';
+      return null;
+    }
+    const saved = await chrome.storage.session.get(['pendingDownloads']);
+    if ((saved.pendingDownloads || []).length > 0) {
+      rejection = '錄音檔還在下載中，請等下載完成再放棄。';
+      return null;
+    }
+    await closeOffscreen();
+    return { ...DEFAULT_STATE };
+  });
+
+  if (rejection) return { success: false, error: rejection, state: s };
+  return { success: true, state: s };
+}
+
+// ------------------------------------------------------------
+// 錄音檔下載（音訊在 offscreen，blob URL 由它建立、下載完才 revoke）
+// ------------------------------------------------------------
+
+async function handleDownloadRecording() {
+  if (!(await offscreenExists())) {
+    return { success: false, error: '錄音資料已不在，無法下載。' };
+  }
+  let result = null;
+  try {
+    result = await chrome.runtime.sendMessage({ target: 'offscreen', type: 'prepare-download' });
+  } catch (e) { /* result 保持 null */ }
+  if (!result || !result.success) {
+    return { success: false, error: (result && result.error) || '準備下載失敗。' };
+  }
+
+  const ids = [];
+  for (const f of result.files) {
+    try {
+      const id = await chrome.downloads.download({ url: f.url, filename: f.filename });
+      ids.push(id);
+    } catch (e) { /* 單檔失敗不擋其他檔 */ }
+  }
+  if (ids.length === 0) {
+    return { success: false, error: '下載啟動失敗。' };
+  }
+
+  await serialized(async () => {
+    const saved = await chrome.storage.session.get(['pendingDownloads']);
+    await chrome.storage.session.set({
+      pendingDownloads: [...(saved.pendingDownloads || []), ...ids]
+    });
+  });
+  return { success: true, count: ids.length };
+}
+
+// 下載全部結束後，通知 offscreen 釋放 blob URL（太早釋放會讓下載中斷）
+chrome.downloads.onChanged.addListener((delta) => {
+  if (!delta.state || (delta.state.current !== 'complete' && delta.state.current !== 'interrupted')) {
+    return;
+  }
+  // 讀-改-寫走序列化佇列：兩個檔案幾乎同時完成也不會互相蓋寫
+  serialized(async () => {
+    const saved = await chrome.storage.session.get(['pendingDownloads']);
+    const before = saved.pendingDownloads || [];
+    if (!before.includes(delta.id)) return;
+    const pending = before.filter(id => id !== delta.id);
+    await chrome.storage.session.set({ pendingDownloads: pending });
+    if (pending.length === 0) {
+      chrome.runtime.sendMessage({ target: 'offscreen', type: 'revoke-download' }).catch(() => {});
+    }
+  });
+});
+
+// ------------------------------------------------------------
+// 管線完成／失敗
+// ------------------------------------------------------------
+
+async function onPipelineDone({ transcript, warnings, durationSec }) {
+  const finalWarnings = [...(warnings || [])];
+
+  // 寫入歷史（storage.local：關瀏覽器也不會消失）
+  try {
+    const saved = await chrome.storage.local.get(['history', 'modelName']);
+    const history = saved.history || [];
+    // 防重複：完成訊息可能因 ack 沒送達而被 offscreen 重送
+    if (!(history[0] && history[0].transcript === transcript)) {
+      history.unshift({
+        id: Date.now(),
+        date: new Date().toISOString(),
+        durationSec: durationSec || 0,
+        model: saved.modelName || DEFAULT_MODEL,
+        transcript,
+        warnings: finalWarnings
+      });
+      await chrome.storage.local.set({ history: history.slice(0, HISTORY_LIMIT) });
+    }
+  } catch (e) {
+    finalWarnings.push('逐字稿寫入歷史紀錄失敗，請立刻複製保存。');
+  }
+
+  await writeState({
+    status: 'done',
+    transcript,
+    warnings: finalWarnings,
+    durationSec: durationSec || 0,
+    detail: null,
+    warning: null,
+    startTime: null,
+    error: null,
+    canRetry: false
+  });
+}
+
+/**
+ * 完成後關閉 offscreen（在 ack 送出之後呼叫）。
+ * 必須有狀態守衛：若使用者已立刻開始「下一場」錄音，絕不能把
+ * 正在錄音的新 offscreen 誤殺——檢查 startInProgress 與目前狀態。
+ * 就算 SW 在計時器觸發前被回收，殘留的 offscreen 也無害
+ * （音訊已釋放、麥克風已關，下次開始錄音會先清掉它）。
+ */
+function closeOffscreenAfterDone() {
+  setTimeout(() => {
+    mutateState(async (state) => {
+      if (startInProgress) return null;
+      if (state.status === 'recording' || state.status === 'processing') return null;
+      await closeOffscreen();
+      return null;
+    }).catch(() => {});
+  }, 500);
+}
+
+async function onPipelineError({ error, canRetry }) {
+  await mutateState(s => s.status === 'done'
+    ? null // 結果已成功送達的話，晚到的錯誤不要蓋掉它
+    : {
+        status: 'error',
+        error,
+        canRetry: !!canRetry,
+        detail: null,
+        warning: null,
+        startTime: null
+      }
+  );
+  // canRetry 時「不能」關 offscreen——錄音資料還在裡面等重試/下載
+  if (!canRetry) {
+    await closeOffscreen();
+  }
+}

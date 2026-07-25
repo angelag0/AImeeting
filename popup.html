@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <title>Meet 逐字稿助手 V4</title>
+  <style>
+    /* ============================================================
+       Design System — Premium Dark Mode（沿用 V3 設計語言）
+       ============================================================ */
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    :root {
+      --bg-primary: #0a0a1a;
+      --bg-card: rgba(255, 255, 255, 0.035);
+      --bg-input: rgba(0, 0, 0, 0.35);
+      --border: rgba(255, 255, 255, 0.07);
+      --border-focus: rgba(99, 141, 255, 0.5);
+      --text: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --red: #ef4444;
+      --red-dark: #dc2626;
+      --red-glow: rgba(239, 68, 68, 0.35);
+      --blue: #3b82f6;
+      --blue-dark: #2563eb;
+      --blue-glow: rgba(59, 130, 246, 0.35);
+      --green: #10b981;
+      --green-bg: rgba(16, 185, 129, 0.12);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.12);
+    }
+
+    body {
+      width: 420px;
+      max-height: 600px;
+      overflow-y: auto;
+      background: var(--bg-primary);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+
+    .container { padding: 18px; display: flex; flex-direction: column; gap: 12px; }
+
+    header { text-align: center; padding: 2px 0 6px; }
+    .logo { font-size: 30px; filter: drop-shadow(0 2px 8px rgba(239, 68, 68, 0.3)); }
+    h1 {
+      font-size: 17px; font-weight: 700;
+      background: linear-gradient(135deg, #f1f5f9 0%, #60a5fa 100%);
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+      background-clip: text; letter-spacing: 0.5px;
+    }
+    .subtitle { font-size: 11px; color: var(--text-muted); margin-top: 2px; letter-spacing: 1px; }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 13px 15px;
+    }
+
+    .section-header {
+      display: flex; justify-content: space-between; align-items: center;
+      font-weight: 600; font-size: 13px; cursor: pointer; user-select: none;
+      color: var(--text-secondary); padding: 2px 0;
+    }
+    .section-header:hover { color: var(--text); }
+    .chevron { font-size: 10px; transition: transform 0.25s ease; color: var(--text-muted); }
+    .chevron.rotated { transform: rotate(-90deg); }
+
+    .section-body {
+      margin-top: 12px; display: flex; flex-direction: column; gap: 10px;
+      max-height: 460px; opacity: 1; overflow: hidden;
+      transition: max-height 0.3s ease, opacity 0.25s ease, margin-top 0.3s ease;
+    }
+    .section-body.collapsed { max-height: 0; opacity: 0; margin-top: 0; }
+
+    .input-group { display: flex; flex-direction: column; gap: 4px; }
+    .input-group label {
+      font-size: 11px; color: var(--text-muted); font-weight: 600; letter-spacing: 0.3px;
+    }
+    .hint { font-size: 11px; color: var(--text-muted); line-height: 1.5; }
+
+    input[type="text"], input[type="password"], select {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      color: var(--text);
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+      width: 100%;
+    }
+    input:focus, select:focus {
+      border-color: var(--border-focus);
+      box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.15);
+    }
+    select option { background: #14142a; }
+
+    .mic-row { display: flex; gap: 8px; align-items: center; }
+    .mic-row select { flex: 1; }
+
+    .level-wrap {
+      height: 8px; border-radius: 4px; background: var(--bg-input);
+      border: 1px solid var(--border); overflow: hidden;
+    }
+    .level-bar {
+      height: 100%; width: 0%;
+      background: linear-gradient(90deg, var(--green), var(--amber));
+      transition: width 0.08s linear;
+    }
+
+    .btn {
+      border: none; border-radius: 8px; padding: 9px 14px;
+      font-size: 13px; font-weight: 600; font-family: inherit; cursor: pointer;
+      display: flex; align-items: center; justify-content: center; gap: 6px;
+      transition: all 0.2s ease;
+    }
+    .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+    .btn-save { background: rgba(255,255,255,0.08); color: var(--text-secondary); border: 1px solid var(--border); }
+    .btn-save:hover:not(:disabled) { background: rgba(255,255,255,0.12); color: var(--text); }
+    .btn-start { background: linear-gradient(135deg, var(--red-dark), var(--red)); color: white; flex: 1; }
+    .btn-start:hover:not(:disabled) { box-shadow: 0 4px 20px var(--red-glow); transform: translateY(-1px); }
+    .btn-stop { background: linear-gradient(135deg, var(--blue-dark), var(--blue)); color: white; flex: 1; }
+    .btn-stop:hover:not(:disabled) { box-shadow: 0 4px 20px var(--blue-glow); transform: translateY(-1px); }
+    .btn-icon {
+      background: rgba(255,255,255,0.06); border: 1px solid var(--border); border-radius: 6px;
+      cursor: pointer; font-size: 12px; padding: 5px 10px; color: var(--text-secondary);
+      font-family: inherit; white-space: nowrap;
+    }
+    .btn-icon:hover { background: rgba(255,255,255,0.12); color: var(--text); }
+    .btn-icon.danger { color: var(--red); border-color: rgba(239,68,68,0.3); }
+
+    .controls { display: flex; gap: 8px; margin-top: 12px; }
+
+    .status-bar { display: flex; align-items: center; gap: 8px; }
+    .status-dot {
+      width: 8px; height: 8px; border-radius: 50%; background: var(--text-muted);
+      flex-shrink: 0; transition: background 0.3s;
+    }
+    .status-dot.recording { background: var(--red); box-shadow: 0 0 8px var(--red-glow); animation: pulse 1.4s ease-in-out infinite; }
+    .status-dot.processing { background: var(--amber); animation: pulse 1s ease-in-out infinite; }
+    .status-dot.done { background: var(--green); }
+    .status-dot.error { background: var(--red); }
+    .status-text { font-size: 12px; color: var(--text-secondary); font-weight: 500; }
+
+    .timer {
+      font-size: 38px; font-weight: 700; text-align: center; padding: 10px 0 2px;
+      font-family: 'Courier New', 'Consolas', monospace; letter-spacing: 3px; color: var(--text);
+    }
+
+    .banner {
+      display: flex; gap: 8px; align-items: flex-start;
+      background: var(--amber-bg); border: 1px solid rgba(245,158,11,0.3);
+      border-radius: 8px; padding: 8px 10px; font-size: 12px; color: var(--amber);
+      margin-top: 10px; line-height: 1.5;
+    }
+
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.25; } }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+
+    .processing { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 14px 0; animation: fadeIn 0.3s ease; }
+    .spinner {
+      width: 26px; height: 26px; border: 3px solid var(--border);
+      border-top-color: var(--blue); border-radius: 50%; animation: spin 0.7s linear infinite;
+    }
+    .processing p { font-size: 13px; color: var(--text-secondary); text-align: center; padding: 0 8px; line-height: 1.6; }
+    .processing .note { font-size: 11px; color: var(--text-muted); }
+
+    .transcript-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 6px; }
+    .transcript-title { font-weight: 600; font-size: 13px; color: var(--text-secondary); flex: 1; }
+    .transcript-content {
+      background: var(--bg-input); border: 1px solid var(--border); border-radius: 8px;
+      padding: 13px; max-height: 300px; overflow-y: auto; font-size: 13px; line-height: 1.8;
+      white-space: pre-wrap; word-break: break-word; animation: fadeIn 0.4s ease;
+    }
+    .speaker { display: inline-block; font-weight: 700; padding: 1px 6px; border-radius: 4px; font-size: 12px; margin-right: 2px; }
+    .speaker-me { background: var(--green-bg); color: var(--green); }
+    .speaker-other { background: rgba(59,130,246,0.12); color: var(--blue); }
+    .timestamp { color: var(--text-muted); font-size: 11px; font-family: 'Courier New', monospace; margin-right: 4px; }
+
+    .warn-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+    .warn-item {
+      background: var(--amber-bg); border: 1px solid rgba(245,158,11,0.25);
+      border-radius: 6px; padding: 6px 10px; font-size: 12px; color: var(--amber); line-height: 1.5;
+    }
+
+    .history-list { display: flex; flex-direction: column; gap: 6px; }
+    .history-item {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      background: var(--bg-input); border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 10px; font-size: 12px; color: var(--text-secondary);
+    }
+    .history-item .meta { flex: 1; }
+    .history-item .meta .d { color: var(--text); font-weight: 600; }
+    .history-empty { font-size: 12px; color: var(--text-muted); text-align: center; padding: 6px 0; }
+
+    .error-card { background: rgba(239,68,68,0.08); border-color: rgba(239,68,68,0.2); }
+    .error-content { display: flex; align-items: flex-start; gap: 8px; }
+    .error-content .icon { font-size: 16px; flex-shrink: 0; margin-top: 1px; }
+    .error-content p { font-size: 13px; color: var(--red); line-height: 1.6; flex: 1; }
+    .error-actions { display: flex; gap: 6px; margin-top: 10px; justify-content: flex-end; flex-wrap: wrap; }
+
+    .feedback { font-size: 12px; color: var(--green); text-align: center; padding: 4px 0 0; opacity: 0; transition: opacity 0.3s ease; }
+    .feedback.show { opacity: 1; }
+
+    .hidden { display: none !important; }
+
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 3px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+
+    <!-- ===== Header ===== -->
+    <header>
+      <div class="logo">🎙️</div>
+      <h1>Meet 逐字稿助手 V4</h1>
+      <p class="subtitle">雙軌分離 · 分段防當 · 失敗可重試</p>
+    </header>
+
+    <!-- ===== Settings ===== -->
+    <section class="card">
+      <div class="section-header" id="settingsToggle">
+        <span>⚙️ 設定</span>
+        <span class="chevron">▾</span>
+      </div>
+      <div class="section-body" id="settingsBody">
+        <div class="input-group">
+          <label for="apiKey">Gemini API Key</label>
+          <input type="password" id="apiKey" placeholder="貼上你的 API Key" autocomplete="off">
+        </div>
+        <div class="input-group">
+          <label for="modelName">模型名稱</label>
+          <input type="text" id="modelName" list="modelOptions" value="gemini-flash-latest" placeholder="gemini-flash-latest">
+          <datalist id="modelOptions">
+            <option value="gemini-flash-latest">預設（自動指向最新版 Flash，永不過期、少 503）</option>
+            <option value="gemini-3.5-flash">備用（固定版本，2026-07-12 已實測音訊轉錄 OK）</option>
+            <option value="gemini-3.1-flash-lite">備用（輕量版）</option>
+          </datalist>
+        </div>
+        <div class="input-group">
+          <label for="micSelect">麥克風（錄「你的聲音」用）</label>
+          <div class="mic-row">
+            <select id="micSelect">
+              <option value="">系統預設</option>
+            </select>
+            <button class="btn-icon" id="micTestBtn">🎤 測試收音</button>
+          </div>
+          <div class="level-wrap"><div class="level-bar" id="levelBar"></div></div>
+          <div class="hint">請選擇你的藍牙耳麥，按「測試收音」後對著它說話，上方綠條要有跳動才算正常。</div>
+        </div>
+        <button class="btn btn-save" id="saveBtn">💾 儲存設定</button>
+        <div class="feedback hidden" id="saveFeedback">✓ 設定已儲存</div>
+        <div class="input-group" style="margin-top: 10px;">
+          <button class="btn-icon" id="exportLogBtn">🐞 下載除錯記錄</button>
+          <div class="hint">在別台電腦測試出問題時，把這份 txt 連同逐字稿一起提供，方便查原因。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ===== Recording ===== -->
+    <section class="card" id="recordingSection">
+      <div class="status-bar">
+        <span class="status-dot idle" id="statusDot"></span>
+        <span class="status-text" id="statusText">待命中</span>
+      </div>
+      <div class="timer" id="timer">00:00:00</div>
+      <div class="banner hidden" id="recWarning"><span>⚠️</span><span id="recWarningText"></span></div>
+      <div class="controls">
+        <button class="btn btn-start" id="startBtn">🔴 開始錄製</button>
+        <button class="btn btn-stop" id="stopBtn" disabled>⏹ 結束錄製</button>
+      </div>
+    </section>
+
+    <!-- ===== Processing ===== -->
+    <section class="card hidden" id="processingSection">
+      <div class="processing">
+        <div class="spinner"></div>
+        <p id="processingText">正在處理音訊…</p>
+        <p class="note">可以放心關閉這個小視窗，處理會在背景繼續進行。</p>
+      </div>
+    </section>
+
+    <!-- ===== Transcript ===== -->
+    <section class="card hidden" id="transcriptSection">
+      <div class="transcript-header">
+        <span class="transcript-title" id="transcriptTitle">📝 逐字稿</span>
+        <button class="btn-icon" id="copyBtn" title="複製逐字稿">📋 複製</button>
+        <button class="btn-icon" id="downloadTxtBtn" title="下載成文字檔">⬇ 下載 .txt</button>
+      </div>
+      <div class="warn-list hidden" id="warnList"></div>
+      <div class="transcript-content" id="transcriptContent"></div>
+      <div class="feedback hidden" id="copyFeedback">✓ 已複製到剪貼簿</div>
+    </section>
+
+    <!-- ===== History ===== -->
+    <section class="card">
+      <div class="section-header" id="historyToggle">
+        <span>🗂️ 歷史紀錄（最近 10 場）</span>
+        <span class="chevron rotated">▾</span>
+      </div>
+      <div class="section-body collapsed" id="historyBody">
+        <div class="history-list" id="historyList"></div>
+        <div class="history-empty hidden" id="historyEmpty">還沒有任何逐字稿</div>
+      </div>
+    </section>
+
+    <!-- ===== Error ===== -->
+    <section class="card error-card hidden" id="errorSection">
+      <div class="error-content">
+        <span class="icon">❌</span>
+        <p id="errorText"></p>
+      </div>
+      <div class="error-actions">
+        <button class="btn-icon hidden" id="permissionHelpBtn">🔓 開啟麥克風授權頁</button>
+        <button class="btn-icon hidden" id="retryBtn">🔄 重試</button>
+        <button class="btn-icon hidden" id="downloadRecBtn">⬇ 下載錄音檔</button>
+        <button class="btn-icon danger" id="dismissError">✕ 放棄</button>
+      </div>
+      <div class="feedback hidden" id="downloadFeedback">✓ 已開始下載，請看瀏覽器的下載清單</div>
+    </section>
+
+  </div>
+
+  <script src="lib/logger.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

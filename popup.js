@@ -1,0 +1,612 @@
+﻿// ============================================================
+// popup.js — V4 彈出視窗 UI
+// ============================================================
+// 狀態一律以 background 的回覆為準（background 存在 storage.session，
+// 就算 service worker 被回收、popup 關掉再開，狀態也不會消失）。
+// ============================================================
+
+const DEFAULT_MODEL = 'gemini-flash-latest';
+
+LogLib.init('popup', entries =>
+  chrome.runtime.sendMessage({ target: 'background', type: 'debug-log', entries }).catch(() => {})
+);
+
+const el = {
+  // 設定
+  apiKey: document.getElementById('apiKey'),
+  exportLogBtn: document.getElementById('exportLogBtn'),
+  modelName: document.getElementById('modelName'),
+  micSelect: document.getElementById('micSelect'),
+  micTestBtn: document.getElementById('micTestBtn'),
+  levelBar: document.getElementById('levelBar'),
+  saveBtn: document.getElementById('saveBtn'),
+  saveFeedback: document.getElementById('saveFeedback'),
+  settingsToggle: document.getElementById('settingsToggle'),
+  settingsBody: document.getElementById('settingsBody'),
+
+  // 錄音
+  statusDot: document.getElementById('statusDot'),
+  statusText: document.getElementById('statusText'),
+  timer: document.getElementById('timer'),
+  startBtn: document.getElementById('startBtn'),
+  stopBtn: document.getElementById('stopBtn'),
+  recWarning: document.getElementById('recWarning'),
+  recWarningText: document.getElementById('recWarningText'),
+
+  // 處理中
+  processingSection: document.getElementById('processingSection'),
+  processingText: document.getElementById('processingText'),
+
+  // 逐字稿
+  transcriptSection: document.getElementById('transcriptSection'),
+  transcriptTitle: document.getElementById('transcriptTitle'),
+  transcriptContent: document.getElementById('transcriptContent'),
+  warnList: document.getElementById('warnList'),
+  copyBtn: document.getElementById('copyBtn'),
+  downloadTxtBtn: document.getElementById('downloadTxtBtn'),
+  copyFeedback: document.getElementById('copyFeedback'),
+
+  // 歷史
+  historyToggle: document.getElementById('historyToggle'),
+  historyBody: document.getElementById('historyBody'),
+  historyList: document.getElementById('historyList'),
+  historyEmpty: document.getElementById('historyEmpty'),
+
+  // 錯誤
+  errorSection: document.getElementById('errorSection'),
+  errorText: document.getElementById('errorText'),
+  permissionHelpBtn: document.getElementById('permissionHelpBtn'),
+  retryBtn: document.getElementById('retryBtn'),
+  downloadRecBtn: document.getElementById('downloadRecBtn'),
+  dismissError: document.getElementById('dismissError'),
+  downloadFeedback: document.getElementById('downloadFeedback')
+};
+
+let timerInterval = null;
+let recordingStartTime = null;
+let micTest = null;               // { stream, ctx, raf }
+let viewingText = '';             // 目前顯示中的逐字稿（複製/下載用）
+let viewingDate = new Date();
+let dismissArmed = false;
+let dismissTimer = null;
+let localErrorActive = false;     // 目前顯示的是「本地錯誤」（非 background 的錯誤狀態）
+
+/** 重新向 background 要一次狀態並渲染 */
+async function refreshState() {
+  try {
+    const r = await chrome.runtime.sendMessage({ target: 'background', action: 'getState' });
+    if (r && r.state) updateUI(r.state);
+  } catch (e) { /* ignore */ }
+}
+
+// ============================================================
+// 初始化
+// ============================================================
+
+document.addEventListener('DOMContentLoaded', async () => {
+  const settings = await chrome.storage.local.get(['apiKey', 'modelName', 'micDeviceId']);
+  if (settings.apiKey) el.apiKey.value = settings.apiKey;
+  el.modelName.value = settings.modelName || DEFAULT_MODEL;
+
+  await refreshMicList(settings.micDeviceId || '');
+  await renderHistory();
+  bindEvents();
+
+  try {
+    const response = await chrome.runtime.sendMessage({ target: 'background', action: 'getState' });
+    if (response && response.state) updateUI(response.state);
+  } catch (e) {
+    console.warn('無法取得背景狀態:', e);
+  }
+});
+
+chrome.runtime.onMessage.addListener((message) => {
+  if (message && message.target === 'popup' && message.type === 'stateUpdate' && message.state) {
+    updateUI(message.state);
+    if (message.state.status === 'done') renderHistory();
+  }
+});
+
+// ============================================================
+// 事件綁定
+// ============================================================
+
+function bindEvents() {
+  el.settingsToggle.addEventListener('click', () => toggleSection(el.settingsToggle, el.settingsBody));
+  el.historyToggle.addEventListener('click', () => toggleSection(el.historyToggle, el.historyBody));
+
+  el.saveBtn.addEventListener('click', async () => {
+    await chrome.storage.local.set({
+      apiKey: el.apiKey.value.trim(),
+      modelName: el.modelName.value.trim() || DEFAULT_MODEL,
+      micDeviceId: el.micSelect.value || ''
+    });
+    el.modelName.value = el.modelName.value.trim() || DEFAULT_MODEL;
+    showFeedback(el.saveFeedback);
+  });
+
+  el.exportLogBtn.addEventListener('click', exportDebugLog);
+  el.micTestBtn.addEventListener('click', toggleMicTest);
+  el.startBtn.addEventListener('click', handleStart);
+  el.stopBtn.addEventListener('click', handleStop);
+  el.copyBtn.addEventListener('click', handleCopy);
+  el.downloadTxtBtn.addEventListener('click', handleDownloadTxt);
+  el.retryBtn.addEventListener('click', handleRetry);
+  el.downloadRecBtn.addEventListener('click', handleDownloadRec);
+  el.dismissError.addEventListener('click', handleDismiss);
+  el.permissionHelpBtn.addEventListener('click', () => {
+    chrome.tabs.create({ url: chrome.runtime.getURL('permission.html') });
+  });
+}
+
+function toggleSection(toggle, body) {
+  body.classList.toggle('collapsed');
+  toggle.querySelector('.chevron').classList.toggle('rotated');
+}
+
+// ============================================================
+// 除錯記錄匯出（跨機器測試時把記錄檔帶回來查）
+// ============================================================
+
+async function exportDebugLog() {
+  const pad2 = n => String(n).padStart(2, '0');
+  const saved = await chrome.storage.local.get(['debugLog', 'modelName']);
+  const log = saved.debugLog || [];
+  const mf = chrome.runtime.getManifest();
+
+  const lines = [
+    `# ${mf.name} v${mf.version} 除錯記錄`,
+    `# 匯出時間：${new Date().toLocaleString('zh-TW')}｜模型設定：${saved.modelName || DEFAULT_MODEL}`,
+    `# ${navigator.userAgent}`,
+    ''
+  ];
+  for (const e of log) {
+    const d = new Date(e.t);
+    const ts = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} `
+      + `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, '0')}`;
+    lines.push(`${ts} [${e.s}] ${e.l.toUpperCase()} ${e.m}`);
+  }
+  if (log.length === 0) lines.push('（目前沒有任何記錄）');
+
+  const d = new Date();
+  const stamp = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}_${pad2(d.getHours())}${pad2(d.getMinutes())}`;
+  chrome.downloads.download({
+    url: 'data:text/plain;charset=utf-8,' + encodeURIComponent('﻿' + lines.join('\n')),
+    filename: `AImeeting除錯記錄_${stamp}.txt`
+  });
+}
+
+// ============================================================
+// 麥克風清單與測試
+// ============================================================
+
+async function refreshMicList(selectedId) {
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const mics = devices.filter(d => d.kind === 'audioinput');
+    el.micSelect.innerHTML = '';
+
+    const defaultOpt = document.createElement('option');
+    defaultOpt.value = '';
+    defaultOpt.textContent = '系統預設';
+    el.micSelect.appendChild(defaultOpt);
+
+    let hasLabels = false;
+    for (const m of mics) {
+      if (!m.deviceId || m.deviceId === 'default') continue;
+      const opt = document.createElement('option');
+      opt.value = m.deviceId;
+      opt.textContent = m.label || '（未命名裝置）';
+      if (m.label) hasLabels = true;
+      el.micSelect.appendChild(opt);
+    }
+
+    if (!hasLabels && mics.length > 0) {
+      defaultOpt.textContent = '系統預設（按「測試收音」授權後可看到裝置名稱）';
+    }
+    if (selectedId) el.micSelect.value = selectedId;
+    if (el.micSelect.value !== selectedId) el.micSelect.value = '';
+  } catch (e) {
+    console.warn('列舉麥克風失敗:', e);
+  }
+}
+
+async function toggleMicTest() {
+  if (micTest) { stopMicTest(); return; }
+
+  const deviceId = el.micSelect.value;
+  try {
+    // 用 exact：測試的必須「正是」正式錄音會用的那支麥克風
+    const constraints = deviceId ? { audio: { deviceId: { exact: deviceId } } } : { audio: true };
+    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+    const ctx = new AudioContext();
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    ctx.createMediaStreamSource(stream).connect(analyser);
+
+    const buf = new Uint8Array(analyser.fftSize);
+    micTest = { stream, ctx, raf: null };
+    el.micTestBtn.textContent = '⏹ 停止測試';
+
+    const loop = () => {
+      if (!micTest) return;
+      analyser.getByteTimeDomainData(buf);
+      let peak = 0;
+      for (let i = 0; i < buf.length; i++) {
+        const dev = Math.abs(buf[i] - 128);
+        if (dev > peak) peak = dev;
+      }
+      el.levelBar.style.width = Math.min(100, Math.round(peak / 128 * 300)) + '%';
+      micTest.raf = requestAnimationFrame(loop);
+    };
+    loop();
+
+    // 已取得權限，重新整理清單以顯示裝置名稱
+    await refreshMicList(el.micSelect.value);
+  } catch (e) {
+    if (e.name === 'NotAllowedError') {
+      showLocalError('麥克風權限被拒絕。請按下面的「開啟麥克風授權頁」，在該頁面允許使用麥克風。', { permissionHelp: true });
+    } else if (e.name === 'OverconstrainedError' || e.name === 'NotFoundError') {
+      showLocalError('找不到選擇的麥克風，它可能已中斷連線。請重新選擇後再測一次。');
+    } else {
+      showLocalError('無法開啟麥克風：' + e.message);
+    }
+  }
+}
+
+function stopMicTest() {
+  if (!micTest) return;
+  if (micTest.raf) cancelAnimationFrame(micTest.raf);
+  micTest.stream.getTracks().forEach(t => t.stop());
+  micTest.ctx.close().catch(() => {});
+  micTest = null;
+  el.micTestBtn.textContent = '🎤 測試收音';
+  el.levelBar.style.width = '0%';
+}
+
+// ============================================================
+// 錄音控制
+// ============================================================
+
+async function handleStart() {
+  // 第一時間就鎖住按鈕，杜絕快速雙擊送出兩個啟動指令
+  if (el.startBtn.disabled) return;
+  el.startBtn.disabled = true;
+  stopMicTest();
+
+  try {
+    const settings = await chrome.storage.local.get(['apiKey']);
+    if (!settings.apiKey) {
+      el.startBtn.disabled = false;
+      showLocalError('請先在「設定」中輸入 Gemini API Key。');
+      return;
+    }
+
+    // 先確認麥克風權限（需要使用者手勢才能跳出授權泡泡）
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream.getTracks().forEach(t => t.stop());
+    } catch (err) {
+      el.startBtn.disabled = false;
+      showLocalError('麥克風權限尚未允許。請按下面的「開啟麥克風授權頁」完成授權後再試一次。', { permissionHelp: true });
+      return;
+    }
+
+    const response = await chrome.runtime.sendMessage({ target: 'background', action: 'startRecording' });
+    if (response && response.success) {
+      updateUI(response.state);
+    } else {
+      // 有回傳狀態就以狀態渲染（error 狀態會帶出重試/下載按鈕），
+      // 沒有的話用本地錯誤顯示，不去動 background 的狀態
+      if (response && response.state && response.state.status === 'error') {
+        updateUI(response.state);
+        if (response.error) el.errorText.textContent = response.error;
+      } else {
+        if (response && response.state) updateUI(response.state);
+        else el.startBtn.disabled = false;
+        showLocalError((response && response.error) || '啟動錄音失敗。');
+      }
+    }
+  } catch (err) {
+    el.startBtn.disabled = false;
+    showLocalError('與背景程式通訊失敗：' + err.message);
+  }
+}
+
+async function handleStop() {
+  el.stopBtn.disabled = true;
+  try {
+    const response = await chrome.runtime.sendMessage({ target: 'background', action: 'stopRecording' });
+    if (response && response.state) updateUI(response.state);
+    else await refreshState();
+  } catch (err) {
+    await refreshState(); // 重新渲染（若仍在錄音，「結束」按鈕會恢復可按）
+    showLocalError('停止錄音失敗：' + err.message);
+  }
+}
+
+async function handleRetry() {
+  el.retryBtn.disabled = true;
+  try {
+    const response = await chrome.runtime.sendMessage({ target: 'background', action: 'retryFailed' });
+    if (response && response.success) {
+      updateUI(response.state);
+    } else {
+      // 只更新錯誤文字，不重畫錯誤卡片——「重試／下載錄音檔」按鈕要留著
+      el.errorText.textContent = (response && response.error) || '重試失敗。';
+    }
+  } finally {
+    el.retryBtn.disabled = false;
+  }
+}
+
+async function handleDownloadRec() {
+  el.downloadRecBtn.disabled = true;
+  try {
+    const response = await chrome.runtime.sendMessage({ target: 'background', action: 'downloadRecording' });
+    if (response && response.success) {
+      showFeedback(el.downloadFeedback);
+    } else {
+      el.errorText.textContent = (response && response.error) || '下載失敗。';
+    }
+  } finally {
+    el.downloadRecBtn.disabled = false;
+  }
+}
+
+// 關閉錯誤訊息：
+// - 「本地錯誤」（popup 自己顯示的訊息）：直接關掉，不動 background 的狀態
+// - 「background 的錯誤狀態」：按兩次確認才放棄（會清掉還沒成功的錄音資料）
+async function handleDismiss() {
+  if (localErrorActive) {
+    localErrorActive = false;
+    el.errorSection.classList.add('hidden');
+    el.dismissError.textContent = '✕ 放棄';
+    await refreshState();
+    return;
+  }
+
+  if (!dismissArmed) {
+    dismissArmed = true;
+    el.dismissError.textContent = '⚠ 再按一次確定放棄';
+    dismissTimer = setTimeout(() => {
+      dismissArmed = false;
+      el.dismissError.textContent = '✕ 放棄';
+    }, 4000);
+    return;
+  }
+  clearTimeout(dismissTimer);
+  dismissArmed = false;
+  el.dismissError.textContent = '✕ 放棄';
+  const response = await chrome.runtime.sendMessage({ target: 'background', action: 'discardError' });
+  if (response && response.success) {
+    updateUI(response.state);
+  } else {
+    // background 拒絕放棄（例如其實正在錄音/下載中）：顯示原因並依實況重畫
+    if (response && response.state) updateUI(response.state);
+    if (response && response.error) showLocalError(response.error);
+  }
+}
+
+// ============================================================
+// 複製與下載
+// ============================================================
+
+async function handleCopy() {
+  try {
+    await navigator.clipboard.writeText(viewingText);
+    showFeedback(el.copyFeedback);
+  } catch (err) {
+    const range = document.createRange();
+    range.selectNodeContents(el.transcriptContent);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.execCommand('copy');
+    showFeedback(el.copyFeedback);
+  }
+}
+
+function handleDownloadTxt() {
+  if (!viewingText) return;
+  const d = viewingDate;
+  const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
+  chrome.downloads.download({
+    url: 'data:text/plain;charset=utf-8,' + encodeURIComponent('﻿' + viewingText),
+    filename: `Meet逐字稿_${stamp}.txt`
+  });
+}
+
+// ============================================================
+// 歷史紀錄
+// ============================================================
+
+async function renderHistory() {
+  const saved = await chrome.storage.local.get(['history']);
+  const history = saved.history || [];
+  el.historyList.innerHTML = '';
+  el.historyEmpty.classList.toggle('hidden', history.length > 0);
+
+  for (const item of history) {
+    const row = document.createElement('div');
+    row.className = 'history-item';
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const d = new Date(item.date);
+    const dateStr = `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const mins = Math.round((item.durationSec || 0) / 60);
+    meta.innerHTML = `<span class="d"></span><br>會議長度約 ${mins} 分鐘`;
+    meta.querySelector('.d').textContent = dateStr;
+
+    const viewBtn = document.createElement('button');
+    viewBtn.className = 'btn-icon';
+    viewBtn.textContent = '檢視';
+    viewBtn.addEventListener('click', () => {
+      showTranscript(item.transcript, item.warnings || [], new Date(item.date), true);
+    });
+
+    row.appendChild(meta);
+    row.appendChild(viewBtn);
+    el.historyList.appendChild(row);
+  }
+}
+
+// ============================================================
+// UI 更新
+// ============================================================
+
+function updateUI(state) {
+  if (!state) return;
+
+  if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+
+  el.processingSection.classList.add('hidden');
+  el.errorSection.classList.add('hidden');
+  el.recWarning.classList.add('hidden');
+  // 逐字稿區塊只在 done / 檢視歷史時顯示，其他狀態先藏起來
+  if (state.status !== 'done') el.transcriptSection.classList.add('hidden');
+
+  switch (state.status) {
+    case 'idle':
+      el.statusDot.className = 'status-dot idle';
+      el.statusText.textContent = '待命中';
+      el.timer.textContent = '00:00:00';
+      el.startBtn.disabled = false;
+      el.stopBtn.disabled = true;
+      break;
+
+    case 'recording':
+      el.statusDot.className = 'status-dot recording';
+      el.statusText.textContent = '錄音中…（關掉這個小視窗也會繼續錄）';
+      el.startBtn.disabled = true;
+      el.stopBtn.disabled = false;
+      recordingStartTime = state.startTime;
+      updateTimerDisplay();
+      timerInterval = setInterval(updateTimerDisplay, 1000);
+      if (state.warning) {
+        el.recWarning.classList.remove('hidden');
+        el.recWarningText.textContent = state.warning;
+      }
+      break;
+
+    case 'processing':
+      el.statusDot.className = 'status-dot processing';
+      el.statusText.textContent = '處理中';
+      el.timer.textContent = '00:00:00';
+      el.startBtn.disabled = true;
+      el.stopBtn.disabled = true;
+      el.processingSection.classList.remove('hidden');
+      el.processingText.textContent = state.detail || '正在處理音訊…';
+      break;
+
+    case 'done':
+      el.statusDot.className = 'status-dot done';
+      el.statusText.textContent = '完成 ✓';
+      el.timer.textContent = '00:00:00';
+      el.startBtn.disabled = false;
+      el.stopBtn.disabled = true;
+      showTranscript(state.transcript || '', state.warnings || [], new Date(), false);
+      break;
+
+    case 'error':
+      el.statusDot.className = 'status-dot error';
+      el.statusText.textContent = '發生錯誤';
+      el.timer.textContent = '00:00:00';
+      el.startBtn.disabled = false;
+      el.stopBtn.disabled = true;
+      showError(state.error || '發生未知錯誤', { canRetry: state.canRetry });
+      break;
+  }
+}
+
+function showTranscript(text, warnings, date, isHistory) {
+  viewingText = text;
+  viewingDate = date;
+  el.transcriptSection.classList.remove('hidden');
+  el.transcriptTitle.textContent = isHistory ? '📝 逐字稿（歷史紀錄）' : '📝 逐字稿';
+  el.transcriptContent.innerHTML = formatTranscript(text);
+
+  el.warnList.innerHTML = '';
+  el.warnList.classList.toggle('hidden', warnings.length === 0);
+  for (const w of warnings) {
+    const div = document.createElement('div');
+    div.className = 'warn-item';
+    div.textContent = '⚠️ ' + w;
+    el.warnList.appendChild(div);
+  }
+}
+
+/** background 的錯誤「狀態」：有放棄（二次確認）與重試/下載按鈕 */
+function showError(message, opts = {}) {
+  localErrorActive = false;
+  clearTimeout(dismissTimer);
+  dismissArmed = false;
+  el.errorSection.classList.remove('hidden');
+  el.errorText.textContent = message;
+  el.statusDot.className = 'status-dot error';
+  el.statusText.textContent = '錯誤';
+  el.retryBtn.classList.toggle('hidden', !opts.canRetry);
+  el.downloadRecBtn.classList.toggle('hidden', !opts.canRetry);
+  el.permissionHelpBtn.classList.add('hidden');
+  el.dismissError.textContent = '✕ 放棄';
+}
+
+/**
+ * popup 自己的「本地錯誤訊息」（設定沒填、權限沒過、通訊失敗等）：
+ * 不代表 background 進入錯誤狀態，所以不動狀態列、不提供「放棄」，
+ * 關閉按鈕只是把訊息收起來。
+ */
+function showLocalError(message, opts = {}) {
+  LogLib.warn('本地錯誤：' + message);
+  localErrorActive = true;
+  clearTimeout(dismissTimer);
+  dismissArmed = false;
+  el.errorSection.classList.remove('hidden');
+  el.errorText.textContent = message;
+  el.retryBtn.classList.add('hidden');
+  el.downloadRecBtn.classList.add('hidden');
+  el.permissionHelpBtn.classList.toggle('hidden', !opts.permissionHelp);
+  el.dismissError.textContent = '✕ 關閉訊息';
+}
+
+// ============================================================
+// 計時器與輔助
+// ============================================================
+
+function updateTimerDisplay() {
+  if (!recordingStartTime) return;
+  const elapsed = Math.floor((Date.now() - recordingStartTime) / 1000);
+  const h = String(Math.floor(elapsed / 3600)).padStart(2, '0');
+  const m = String(Math.floor((elapsed % 3600) / 60)).padStart(2, '0');
+  const s = String(elapsed % 60).padStart(2, '0');
+  el.timer.textContent = `${h}:${m}:${s}`;
+}
+
+function formatTranscript(text) {
+  if (!text) return '';
+  let html = text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+  html = html.replace(
+    /\[(\d{1,3}:\d{2}(?::\d{2})?)\]/g,
+    '<span class="timestamp">[$1]</span>'
+  );
+  html = html.replace(/【我】/g, '<span class="speaker speaker-me">【我】</span>');
+  html = html.replace(
+    /【(與會者\s*[A-Za-z0-9]*)】/g,
+    '<span class="speaker speaker-other">【$1】</span>'
+  );
+  html = html.replace(/\n/g, '<br>');
+  return html;
+}
+
+function showFeedback(feedbackEl) {
+  feedbackEl.classList.remove('hidden');
+  feedbackEl.classList.add('show');
+  setTimeout(() => {
+    feedbackEl.classList.remove('show');
+    setTimeout(() => feedbackEl.classList.add('hidden'), 300);
+  }, 1800);
+}

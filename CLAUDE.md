@@ -1,0 +1,55 @@
+# AIMeeting — Meet 逐字稿助手（Chrome 擴充功能）
+
+Chrome MV3 擴充功能：Google Meet 會議雙軌錄音（麥克風＝「我」、分頁音訊＝「其他與會者」），
+結束後上傳 Gemini API 轉成繁體中文逐字稿，依時間戳合併雙軌。
+純 vanilla JS、無建置流程、無外部相依，`chrome://extensions` 「載入未封裝項目」即可執行。
+
+## 架構地圖（動工前先讀）
+
+| 檔案 | 角色 |
+|---|---|
+| `background.js` | Service Worker 薄協調層：狀態機唯一寫入者（storage.session）、badge、下載、看門狗。**不碰音訊與 Gemini API** |
+| `offscreen.js` | 總指揮：錄音、轉檔、VAD 剪靜音、上傳、轉錄、合併全在這裡（offscreen document 不受 SW 30 秒閒置回收影響） |
+| `lib/recorder.js` | 雙軌分段錄音引擎（10 分鐘一段、斷線補靜音、麥克風監測） |
+| `lib/audio.js` | webm→PCM/WAV 轉檔、VAD 靜音偵測（純函式可 Node 測） |
+| `lib/gemini.js` | Gemini Files API 上傳 + generateContent、429/503/5xx 重試矩陣、提示詞 |
+| `lib/merge.js` | 逐字稿解析、時間戳還原（cutMap）、雙軌合併（純函式可 Node 測） |
+| `lib/logger.js` | 跨情境除錯記錄（storage.local 環形緩衝，popup 一鍵匯出） |
+| `popup.html` / `popup.js` | 使用者介面（設定、錄音控制、逐字稿、歷史） |
+| `使用說明.md` | 給**非技術使用者**的操作手冊，維持白話 |
+
+訊息流：popup ↔ background ↔ offscreen，全部走 `chrome.runtime` message，以 `target` 欄位路由。
+
+## 必守約束
+
+1. **lib/ 的純函式必須維持 Node 可測**（檔尾 `module.exports` 防護已就位）：
+   改 audio／merge／gemini 的純函式後跑 `node tests/pure-functions.test.js`。
+2. **提示詞絕對不放完整範例句**：音訊遇到靜音時，模型會把範例句整句抄進逐字稿
+   （實際踩過的坑，見 `lib/gemini.js` 的註解）。同理，長靜音一律先由 VAD 剪除再送轉錄。
+3. **除錯記錄不得含逐字稿內文與 API Key**：LogLib 只記長度、HTTP 狀態碼、統計值，
+   讓使用者能放心把記錄檔傳回來。
+4. **音訊資料在逐字稿「確認送達」前絕不釋放**；任何失敗路徑都必須留活路
+   （「重試」或「下載錄音檔」至少一個可用）。
+5. **狀態一律經 background 的 `mutateState` 序列化佇列**讀改寫，不得繞過
+   （並發訊息互相蓋寫是 V3 時代的災難來源）。
+6. 對使用者可見的改動，三件事一起做：`manifest.json` 版本號遞增、
+   `CHANGELOG.md` 補條目、必要時更新 `使用說明.md`。
+
+## 驗證（改動後必跑）
+
+```bash
+node tests/pure-functions.test.js                         # 純函式測試
+for f in *.js lib/*.js tests/*.js; do node --check "$f"; done   # 語法檢查
+```
+
+實測流程：`chrome://extensions` 重新載入 → 開一場 Meet 實錄一小段 →
+確認逐字稿、時間戳、警告訊息符合預期。查問題先看 popup「⚙️ 設定 → 🐞 下載除錯記錄」。
+
+測試 Gemini 相關改動時注意免費額度限流（約 10 RPM，程式內已有 7 秒節流）。
+
+## 慣例
+
+- 溝通、註解、commit 訊息、文件一律繁體中文（台灣用語）；程式識別字維持英文。
+- 註解風格沿用現有檔案：檔頭「職責清單」區塊註解＋關鍵決策寫 why（不寫 what）。
+- 預設模型集中在 `DEFAULT_MODEL` 常數（`background.js` 與 `popup.js` 各一份，改動要同步）。
+- 錯誤訊息面向非技術使用者：白話、講清楚下一步該按什麼（參照 `lib/gemini.js` 的 `friendlyMessage`）。

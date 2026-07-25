@@ -1,0 +1,18 @@
+# 作業系統
+.DS_Store
+Thumbs.db
+
+# 編輯器 / 工具
+.vscode/
+.idea/
+*.log
+
+# Claude Code 本機設定（個人權限設定不入版控）
+.claude/settings.local.json
+
+# 打包產物（上架或分發用的 zip）
+*.zip
+dist/
+
+# Node（目前無相依，防止未來誤加）
+node_modules/
