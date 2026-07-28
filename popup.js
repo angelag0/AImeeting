@@ -19,6 +19,7 @@ const el = {
   micSelect: document.getElementById('micSelect'),
   micTestBtn: document.getElementById('micTestBtn'),
   levelBar: document.getElementById('levelBar'),
+  saveRecording: document.getElementById('saveRecording'),
   saveBtn: document.getElementById('saveBtn'),
   saveFeedback: document.getElementById('saveFeedback'),
   settingsToggle: document.getElementById('settingsToggle'),
@@ -32,6 +33,9 @@ const el = {
   stopBtn: document.getElementById('stopBtn'),
   recWarning: document.getElementById('recWarning'),
   recWarningText: document.getElementById('recWarningText'),
+  micPermBanner: document.getElementById('micPermBanner'),
+  micPermText: document.getElementById('micPermText'),
+  micPermBtn: document.getElementById('micPermBtn'),
 
   // 處理中
   processingSection: document.getElementById('processingSection'),
@@ -70,6 +74,8 @@ let viewingDate = new Date();
 let dismissArmed = false;
 let dismissTimer = null;
 let localErrorActive = false;     // 目前顯示的是「本地錯誤」（非 background 的錯誤狀態）
+let viewingHistory = false;       // 目前逐字稿區塊顯示的是歷史紀錄（狀態更新不可以把它收掉）
+let micPermission = 'unknown';    // granted | prompt | denied | unknown（查不到就不擋人）
 
 /** 重新向 background 要一次狀態並渲染 */
 async function refreshState() {
@@ -84,11 +90,13 @@ async function refreshState() {
 // ============================================================
 
 document.addEventListener('DOMContentLoaded', async () => {
-  const settings = await chrome.storage.local.get(['apiKey', 'modelName', 'micDeviceId']);
+  const settings = await chrome.storage.local.get(['apiKey', 'modelName', 'micDeviceId', 'saveRecording']);
   if (settings.apiKey) el.apiKey.value = settings.apiKey;
   el.modelName.value = settings.modelName || DEFAULT_MODEL;
+  el.saveRecording.checked = !!settings.saveRecording;
 
   await refreshMicList(settings.micDeviceId || '');
+  await refreshMicPermission();
   await renderHistory();
   bindEvents();
 
@@ -119,9 +127,17 @@ function bindEvents() {
     await chrome.storage.local.set({
       apiKey: el.apiKey.value.trim(),
       modelName: el.modelName.value.trim() || DEFAULT_MODEL,
-      micDeviceId: el.micSelect.value || ''
+      micDeviceId: el.micSelect.value || '',
+      saveRecording: el.saveRecording.checked
     });
     el.modelName.value = el.modelName.value.trim() || DEFAULT_MODEL;
+    showFeedback(el.saveFeedback);
+  });
+
+  // 勾選當下就存檔：這個選項在「錄音結束後」才生效，
+  // 忘了按「儲存設定」就整場錄音白勾，代價太大
+  el.saveRecording.addEventListener('change', async () => {
+    await chrome.storage.local.set({ saveRecording: el.saveRecording.checked });
     showFeedback(el.saveFeedback);
   });
 
@@ -134,9 +150,8 @@ function bindEvents() {
   el.retryBtn.addEventListener('click', handleRetry);
   el.downloadRecBtn.addEventListener('click', handleDownloadRec);
   el.dismissError.addEventListener('click', handleDismiss);
-  el.permissionHelpBtn.addEventListener('click', () => {
-    chrome.tabs.create({ url: chrome.runtime.getURL('permission.html') });
-  });
+  el.permissionHelpBtn.addEventListener('click', openPermissionPage);
+  el.micPermBtn.addEventListener('click', openPermissionPage);
 }
 
 function toggleSection(toggle, body) {
@@ -174,6 +189,50 @@ async function exportDebugLog() {
     url: 'data:text/plain;charset=utf-8,' + encodeURIComponent('﻿' + lines.join('\n')),
     filename: `AImeeting除錯記錄_${stamp}.txt`
   });
+}
+
+// ============================================================
+// 麥克風權限預檢
+// ============================================================
+// popup 裡「跳不出」麥克風授權對話框（小視窗一失焦就關閉，對話框還沒回應
+// 就被連帶關掉），所以權限不在時 getUserMedia 只會直接丟 NotAllowedError。
+// 等使用者按下去才發現太晚——尤其重新載入擴充功能後授權常會被清掉。
+// 開啟 popup 就先查一次，缺權限直接在錄音卡片上掛橫幅與授權按鈕。
+// ============================================================
+
+async function refreshMicPermission() {
+  let state = 'unknown';
+  try {
+    if (navigator.permissions && navigator.permissions.query) {
+      const status = await navigator.permissions.query({ name: 'microphone' });
+      state = status.state;
+      // 使用者在授權頁按下允許時，還開著的 popup 要即時把橫幅收掉
+      status.onchange = () => renderMicPermission(status.state);
+    }
+  } catch (e) {
+    // 查詢失敗（舊版 Chrome 不認 microphone）：一律當作不明，不誤報也不擋人
+    state = 'unknown';
+  }
+  renderMicPermission(state);
+}
+
+function renderMicPermission(state) {
+  micPermission = state;
+  const missing = state === 'prompt' || state === 'denied';
+  el.micPermBanner.classList.toggle('hidden', !missing);
+  if (!missing) return;
+
+  el.micPermText.textContent = state === 'denied'
+    ? '麥克風被封鎖了，現在錄音只會錄到其他人的聲音。按右邊「授權」開啟授權頁，'
+      + '照頁面指示把麥克風改成「允許」。'
+    : '還沒授權麥克風，現在錄音只會錄到其他人的聲音。按右邊「授權」完成授權'
+      + '（這個小視窗裡跳不出授權框，一定要用授權頁）。';
+  if (state === 'denied') LogLib.warn('麥克風權限預檢：已被封鎖');
+  else LogLib.warn('麥克風權限預檢：尚未授權');
+}
+
+function openPermissionPage() {
+  chrome.tabs.create({ url: chrome.runtime.getURL('permission.html') });
 }
 
 // ============================================================
@@ -243,7 +302,9 @@ async function toggleMicTest() {
 
     // 已取得權限，重新整理清單以顯示裝置名稱
     await refreshMicList(el.micSelect.value);
+    await refreshMicPermission();
   } catch (e) {
+    await refreshMicPermission();
     if (e.name === 'NotAllowedError') {
       showLocalError('麥克風權限被拒絕。請按下面的「開啟麥克風授權頁」，在該頁面允許使用麥克風。', { permissionHelp: true });
     } else if (e.name === 'OverconstrainedError' || e.name === 'NotFoundError') {
@@ -288,7 +349,13 @@ async function handleStart() {
       stream.getTracks().forEach(t => t.stop());
     } catch (err) {
       el.startBtn.disabled = false;
-      showLocalError('麥克風權限尚未允許。請按下面的「開啟麥克風授權頁」完成授權後再試一次。', { permissionHelp: true });
+      await refreshMicPermission();   // 順便把錄音卡片上的權限橫幅點亮
+      showLocalError(
+        micPermission === 'denied'
+          ? '麥克風被封鎖了。請按下面的「開啟麥克風授權頁」，在該頁依指示把麥克風改成「允許」後再試一次。'
+          : '麥克風權限尚未允許。請按下面的「開啟麥克風授權頁」完成授權後再試一次。',
+        { permissionHelp: true }
+      );
       return;
     }
 
@@ -444,6 +511,8 @@ async function renderHistory() {
     viewBtn.textContent = '檢視';
     viewBtn.addEventListener('click', () => {
       showTranscript(item.transcript, item.warnings || [], new Date(item.date), true);
+      // 逐字稿區塊排在歷史紀錄「上面」，不捲過去的話按了像沒反應
+      el.transcriptSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
 
     row.appendChild(meta);
@@ -464,8 +533,9 @@ function updateUI(state) {
   el.processingSection.classList.add('hidden');
   el.errorSection.classList.add('hidden');
   el.recWarning.classList.add('hidden');
-  // 逐字稿區塊只在 done / 檢視歷史時顯示，其他狀態先藏起來
-  if (state.status !== 'done') el.transcriptSection.classList.add('hidden');
+  // 逐字稿區塊只在 done / 檢視歷史時顯示，其他狀態先藏起來。
+  // 正在看歷史時不收——處理中每來一次進度就把使用者正在讀的逐字稿藏掉，很惱人
+  if (state.status !== 'done' && !viewingHistory) el.transcriptSection.classList.add('hidden');
 
   switch (state.status) {
     case 'idle':
@@ -523,8 +593,12 @@ function updateUI(state) {
 function showTranscript(text, warnings, date, isHistory) {
   viewingText = text;
   viewingDate = date;
+  viewingHistory = isHistory;
   el.transcriptSection.classList.remove('hidden');
-  el.transcriptTitle.textContent = isHistory ? '📝 逐字稿（歷史紀錄）' : '📝 逐字稿';
+  // 歷史逐字稿標上日期，才分得出現在看的是哪一場
+  el.transcriptTitle.textContent = isHistory
+    ? `📝 逐字稿（${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}）`
+    : '📝 逐字稿';
   el.transcriptContent.innerHTML = formatTranscript(text);
 
   el.warnList.innerHTML = '';

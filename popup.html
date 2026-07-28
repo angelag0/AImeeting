@@ -71,7 +71,7 @@
 
     .section-body {
       margin-top: 12px; display: flex; flex-direction: column; gap: 10px;
-      max-height: 460px; opacity: 1; overflow: hidden;
+      max-height: 620px; opacity: 1; overflow: hidden;
       transition: max-height 0.3s ease, opacity 0.25s ease, margin-top 0.3s ease;
     }
     .section-body.collapsed { max-height: 0; opacity: 0; margin-top: 0; }
@@ -101,6 +101,13 @@
 
     .mic-row { display: flex; gap: 8px; align-items: center; }
     .mic-row select { flex: 1; }
+
+    .check-row {
+      display: flex; align-items: center; gap: 8px; cursor: pointer;
+      font-size: 12px; font-weight: 600; color: var(--text-secondary); user-select: none;
+    }
+    .check-row:hover { color: var(--text); }
+    .check-row input { width: 14px; height: 14px; accent-color: var(--blue); cursor: pointer; }
 
     .level-wrap {
       height: 8px; border-radius: 4px; background: var(--bg-input);
@@ -157,6 +164,8 @@
       border-radius: 8px; padding: 8px 10px; font-size: 12px; color: var(--amber);
       margin-top: 10px; line-height: 1.5;
     }
+    .banner .grow { flex: 1; }
+    .banner button { flex-shrink: 0; align-self: center; }
 
     @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.25; } }
     @keyframes spin { to { transform: rotate(360deg); } }
@@ -255,6 +264,16 @@
           <div class="level-wrap"><div class="level-bar" id="levelBar"></div></div>
           <div class="hint">請選擇你的藍牙耳麥，按「測試收音」後對著它說話，上方綠條要有跳動才算正常。</div>
         </div>
+        <div class="input-group">
+          <label class="check-row" for="saveRecording">
+            <input type="checkbox" id="saveRecording">
+            <span>逐字稿完成後，也保存錄音檔</span>
+          </label>
+          <div class="hint">
+            兩軌各存一個 WAV 到你的「下載」資料夾（我的聲音／其他與會者）。
+            檔案不小：一小時的會議兩軌合計約 230MB，建議聽完就刪。
+          </div>
+        </div>
         <button class="btn btn-save" id="saveBtn">💾 儲存設定</button>
         <div class="feedback hidden" id="saveFeedback">✓ 設定已儲存</div>
         <div class="input-group" style="margin-top: 10px;">
@@ -272,6 +291,11 @@
       </div>
       <div class="timer" id="timer">00:00:00</div>
       <div class="banner hidden" id="recWarning"><span>⚠️</span><span id="recWarningText"></span></div>
+      <div class="banner hidden" id="micPermBanner">
+        <span>⚠️</span>
+        <span class="grow" id="micPermText"></span>
+        <button class="btn-icon" id="micPermBtn">🔓 授權</button>
+      </div>
       <div class="controls">
         <button class="btn btn-start" id="startBtn">🔴 開始錄製</button>
         <button class="btn btn-stop" id="stopBtn" disabled>⏹ 結束錄製</button>

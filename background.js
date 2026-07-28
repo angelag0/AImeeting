@@ -337,6 +337,9 @@ async function handleStart() {
       return { success: false, error: (result && result.error) || '啟動錄音失敗。', state };
     }
 
+    // 新的一場：自動保存的去重旗標要歸零
+    await chrome.storage.session.set({ autoSaveDone: false });
+
     const newState = await writeState({
       ...DEFAULT_STATE,
       status: 'recording',
@@ -439,8 +442,7 @@ async function handleDiscard() {
         : '目前沒有可放棄的項目。';
       return null;
     }
-    const saved = await chrome.storage.session.get(['pendingDownloads']);
-    if ((saved.pendingDownloads || []).length > 0) {
+    if ((await countLiveDownloads()) > 0) {
       rejection = '錄音檔還在下載中，請等下載完成再放棄。';
       return null;
     }
@@ -488,6 +490,62 @@ async function handleDownloadRecording() {
   return { success: true, count: ids.length };
 }
 
+/**
+ * 「完成後也保存錄音檔」選項（設定裡的勾選框）：轉錄成功時自動把兩軌存成 WAV。
+ * 失敗一律降級成警告——逐字稿已經拿到了，不能因為存檔失敗把整場變成錯誤狀態。
+ * autoSaveDone 去重：完成訊息可能因 ack 沒送達而被 offscreen 重送，
+ * 重送時不可以再下載一份。
+ */
+async function maybeAutoSaveRecording(warnings) {
+  try {
+    const opt = await chrome.storage.local.get(['saveRecording']);
+    if (!opt.saveRecording) return;
+
+    const flag = await chrome.storage.session.get(['autoSaveDone']);
+    if (flag.autoSaveDone) return;
+
+    const result = await handleDownloadRecording();
+    if (result.success) {
+      await chrome.storage.session.set({ autoSaveDone: true });
+      LogLib.info(`自動保存錄音檔：${result.count} 個檔案開始下載`);
+    } else {
+      LogLib.warn('自動保存錄音檔失敗：' + result.error);
+      warnings.push(`錄音檔自動保存失敗（${result.error}），逐字稿不受影響。`);
+    }
+  } catch (e) {
+    LogLib.warn('自動保存錄音檔發生例外：' + e.message);
+    warnings.push('錄音檔自動保存失敗，逐字稿不受影響。');
+  }
+}
+
+/**
+ * 真正還在下載中的檔案數（順便把已結束的 id 清掉）。
+ * 不能只信 pendingDownloads：SW 被回收時 onChanged 有機會整個漏掉，
+ * 留下永遠清不掉的殘留 id——那會卡住「放棄」，也會讓 offscreen 一直不關、
+ * 白白佔著幾百 MB 記憶體。所以每次都跟 downloads API 對帳。
+ * 呼叫端都在序列化佇列內，這裡只碰 storage、不再排隊（會死鎖）。
+ */
+async function countLiveDownloads() {
+  const saved = await chrome.storage.session.get(['pendingDownloads']);
+  const ids = saved.pendingDownloads || [];
+  if (ids.length === 0) return 0;
+
+  const alive = [];
+  for (const id of ids) {
+    try {
+      const [item] = await chrome.downloads.search({ id });
+      if (item && item.state === 'in_progress') alive.push(id);
+    } catch (e) { /* 查不到就當作已結束 */ }
+  }
+  if (alive.length !== ids.length) {
+    await chrome.storage.session.set({ pendingDownloads: alive });
+    if (alive.length === 0) {
+      chrome.runtime.sendMessage({ target: 'offscreen', type: 'revoke-download' }).catch(() => {});
+    }
+  }
+  return alive.length;
+}
+
 // 下載全部結束後，通知 offscreen 釋放 blob URL（太早釋放會讓下載中斷）
 chrome.downloads.onChanged.addListener((delta) => {
   if (!delta.state || (delta.state.current !== 'complete' && delta.state.current !== 'interrupted')) {
@@ -502,6 +560,9 @@ chrome.downloads.onChanged.addListener((delta) => {
     await chrome.storage.session.set({ pendingDownloads: pending });
     if (pending.length === 0) {
       chrome.runtime.sendMessage({ target: 'offscreen', type: 'revoke-download' }).catch(() => {});
+      // 自動保存時，完成後的關閉會被下載擋下來（見 closeOffscreenAfterDone），
+      // 現在下載結束了才補做
+      closeOffscreenAfterDone();
     }
   });
 });
@@ -512,6 +573,10 @@ chrome.downloads.onChanged.addListener((delta) => {
 
 async function onPipelineDone({ transcript, warnings, durationSec }) {
   const finalWarnings = [...(warnings || [])];
+
+  // 自動保存錄音檔一定要在 ack 送出「之前」做完：offscreen 收到 ack 就釋放音訊。
+  // （blob URL 一旦建立就自己活著，之後 offscreen 丟掉 Blob 變數也不影響下載）
+  await maybeAutoSaveRecording(finalWarnings);
 
   // 寫入歷史（storage.local：關瀏覽器也不會消失）
   try {
@@ -548,8 +613,11 @@ async function onPipelineDone({ transcript, warnings, durationSec }) {
 
 /**
  * 完成後關閉 offscreen（在 ack 送出之後呼叫）。
- * 必須有狀態守衛：若使用者已立刻開始「下一場」錄音，絕不能把
- * 正在錄音的新 offscreen 誤殺——檢查 startInProgress 與目前狀態。
+ * 三道守衛：
+ * 1. startInProgress／錄音中／處理中 → 使用者已開始「下一場」，絕不誤殺新的 offscreen
+ * 2. 只在 done 才關 → error + 可重試的音訊要留在裡面等重試或下載
+ * 3. 還有錄音檔在下載 → 先不關（blob URL 屬於 offscreen，關掉下載就斷了）；
+ *    下載全部結束時 downloads.onChanged 會再呼叫一次
  * 就算 SW 在計時器觸發前被回收，殘留的 offscreen 也無害
  * （音訊已釋放、麥克風已關，下次開始錄音會先清掉它）。
  */
@@ -557,7 +625,8 @@ function closeOffscreenAfterDone() {
   setTimeout(() => {
     mutateState(async (state) => {
       if (startInProgress) return null;
-      if (state.status === 'recording' || state.status === 'processing') return null;
+      if (state.status !== 'done') return null;
+      if ((await countLiveDownloads()) > 0) return null;
       await closeOffscreen();
       return null;
     }).catch(() => {});

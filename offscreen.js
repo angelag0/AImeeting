@@ -540,13 +540,17 @@ async function finishSuccess() {
 }
 
 // ------------------------------------------------------------
-// 錄音檔下載（失敗時的保險）：兩軌各組成一個 WAV
+// 錄音檔下載：兩軌各組成一個 WAV
+// 兩種觸發——失敗時使用者手動按「下載錄音檔」，或成功後 background 依
+// 「完成後也保存錄音檔」設定自動呼叫（都走同一條路：background 代發 downloads）
 // ------------------------------------------------------------
 
 function prepareDownload() {
   const files = [];
   const date = new Date();
-  const stamp = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+  const p2 = (n) => String(n).padStart(2, '0');
+  // 帶到「時分」：同一天開好幾場會時，檔名才不會撞在一起（撞名 Chrome 會自動加 (1)，很難分辨）
+  const stamp = `${date.getFullYear()}-${p2(date.getMonth() + 1)}-${p2(date.getDate())}_${p2(date.getHours())}${p2(date.getMinutes())}`;
 
   for (const track of ['me', 'others']) {
     const segs = segments[track];
@@ -560,5 +564,6 @@ function prepareDownload() {
       filename: `Meet錄音_${track === 'me' ? '我的聲音' : '其他與會者'}_${stamp}.wav`
     });
   }
+  LogLib.info(`準備錄音檔下載：${files.length} 個 WAV`);
   return files;
 }
