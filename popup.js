@@ -51,6 +51,14 @@ const el = {
   downloadTxtBtn: document.getElementById('downloadTxtBtn'),
   copyFeedback: document.getElementById('copyFeedback'),
 
+  // 錄音保留（完成後可重新轉譯）
+  audioKeptBox: document.getElementById('audioKeptBox'),
+  audioKeptTitle: document.getElementById('audioKeptTitle'),
+  retranscribeBtn: document.getElementById('retranscribeBtn'),
+  downloadAudioBtn: document.getElementById('downloadAudioBtn'),
+  discardAudioBtn: document.getElementById('discardAudioBtn'),
+  audioFeedback: document.getElementById('audioFeedback'),
+
   // 歷史
   historyToggle: document.getElementById('historyToggle'),
   historyBody: document.getElementById('historyBody'),
@@ -77,6 +85,8 @@ let dismissTimer = null;
 let localErrorActive = false;     // 目前顯示的是「本地錯誤」（非 background 的錯誤狀態）
 let viewingHistory = false;       // 目前逐字稿區塊顯示的是歷史紀錄（狀態更新不可以把它收掉）
 let micPermission = 'unknown';    // granted | prompt | denied | unknown（查不到就不擋人）
+let audioKept = false;            // 這場的錄音還留在記憶體（可重新轉譯）
+let keptDurationSec = 0;
 
 /** 重新向 background 要一次狀態並渲染 */
 async function refreshState() {
@@ -148,6 +158,9 @@ function bindEvents() {
   el.stopBtn.addEventListener('click', handleStop);
   el.copyBtn.addEventListener('click', handleCopy);
   el.downloadTxtBtn.addEventListener('click', handleDownloadTxt);
+  el.retranscribeBtn.addEventListener('click', handleRetranscribe);
+  el.downloadAudioBtn.addEventListener('click', handleDownloadKeptAudio);
+  el.discardAudioBtn.addEventListener('click', handleDiscardAudio);
   el.retryBtn.addEventListener('click', handleRetry);
   el.downloadRecBtn.addEventListener('click', handleDownloadRec);
   el.dismissError.addEventListener('click', handleDismiss);
@@ -443,6 +456,61 @@ async function handleDownloadRec() {
   }
 }
 
+// ============================================================
+// 保留的錄音：重新轉譯／下載／清除
+// ============================================================
+
+async function handleRetranscribe() {
+  el.retranscribeBtn.disabled = true;
+  try {
+    const response = await chrome.runtime.sendMessage({
+      target: 'background', action: 'retranscribe'
+    });
+    if (response && response.success) {
+      // 剛才可能正在看歷史紀錄：重轉開始了，畫面要讓給「處理中」
+      viewingHistory = false;
+      updateUI(response.state);
+    } else {
+      if (response && response.state) updateUI(response.state);
+      showLocalError((response && response.error) || '重新轉譯失敗。');
+    }
+  } catch (err) {
+    showLocalError('與背景程式通訊失敗：' + err.message);
+  } finally {
+    el.retranscribeBtn.disabled = false;
+  }
+}
+
+async function handleDownloadKeptAudio() {
+  el.downloadAudioBtn.disabled = true;
+  try {
+    const response = await chrome.runtime.sendMessage({ target: 'background', action: 'downloadRecording' });
+    if (response && response.success) {
+      showFeedback(el.audioFeedback, '✓ 已開始下載，請看瀏覽器的下載清單');
+    } else {
+      showLocalError((response && response.error) || '下載失敗。');
+    }
+  } finally {
+    el.downloadAudioBtn.disabled = false;
+  }
+}
+
+async function handleDiscardAudio() {
+  el.discardAudioBtn.disabled = true;
+  try {
+    const response = await chrome.runtime.sendMessage({ target: 'background', action: 'discardAudio' });
+    if (response && response.success) {
+      audioKept = false;
+      el.audioKeptBox.classList.add('hidden');
+    } else {
+      if (response && response.state) updateUI(response.state);
+      showLocalError((response && response.error) || '清除錄音失敗。');
+    }
+  } finally {
+    el.discardAudioBtn.disabled = false;
+  }
+}
+
 // 關閉錯誤訊息：
 // - 「本地錯誤」（popup 自己顯示的訊息）：直接關掉，不動 background 的狀態
 // - 「background 的錯誤狀態」：按兩次確認才放棄（會清掉還沒成功的錄音資料）
@@ -550,11 +618,16 @@ async function renderHistory() {
 function updateUI(state) {
   if (!state) return;
 
+  audioKept = !!state.audioKept;
+  keptDurationSec = state.durationSec || 0;
+
   if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
 
   el.processingSection.classList.add('hidden');
   el.errorSection.classList.add('hidden');
   el.recWarning.classList.add('hidden');
+  // 錄音保留區只屬於「當下這場」：不是完成狀態就收起來
+  if (state.status !== 'done') el.audioKeptBox.classList.add('hidden');
   // 逐字稿區塊只在 done / 檢視歷史時顯示，其他狀態先藏起來。
   // 正在看歷史時不收——處理中每來一次進度就把使用者正在讀的逐字稿藏掉，很惱人
   if (state.status !== 'done' && !viewingHistory) el.transcriptSection.classList.add('hidden');
@@ -631,6 +704,16 @@ function showTranscript(text, warnings, date, isHistory) {
     div.textContent = '⚠️ ' + w;
     el.warnList.appendChild(div);
   }
+
+  // 歷史紀錄那幾場的錄音早就不在了，只有「當下這場」能重新轉譯
+  const canRetranscribe = audioKept && !isHistory;
+  el.audioKeptBox.classList.toggle('hidden', !canRetranscribe);
+  if (canRetranscribe) {
+    const mins = Math.round(keptDurationSec / 60);
+    el.audioKeptTitle.textContent = mins > 0
+      ? `🎧 這場的錄音還留著（約 ${mins} 分鐘），可以重新轉譯`
+      : '🎧 這場的錄音還留著，可以重新轉譯';
+  }
 }
 
 /** background 的錯誤「狀態」：有放棄（二次確認）與重試/下載按鈕 */
@@ -698,7 +781,8 @@ function formatTranscript(text) {
   return html;
 }
 
-function showFeedback(feedbackEl) {
+function showFeedback(feedbackEl, text) {
+  if (text) feedbackEl.textContent = text;
   feedbackEl.classList.remove('hidden');
   feedbackEl.classList.add('show');
   setTimeout(() => {

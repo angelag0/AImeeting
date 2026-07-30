@@ -26,6 +26,7 @@ const DEFAULT_STATE = {
   durationSec: null,
   error: null,
   canRetry: false,
+  audioKept: false,      // 逐字稿完成後音訊仍留在 offscreen（可重新轉譯）
   updatedAt: null        // 最後一次狀態變更時間（看門狗用）
 };
 
@@ -105,6 +106,11 @@ function writeState(patch) {
  */
 function reconcileState() {
   return mutateState(async (state) => {
+    // 完成後留著的音訊隨 offscreen 一起活：瀏覽器重啟過就把旗標收回，
+    // 否則 UI 會給出一按就失敗的「重新轉譯」
+    if (state.status === 'done' && state.audioKept) {
+      return (await offscreenExists()) ? null : { audioKept: false };
+    }
     if (state.status !== 'recording' && state.status !== 'processing') return null;
 
     const alive = await offscreenExists();
@@ -215,6 +221,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'importAudio':
       respond(handleImportAudio(message));
       return true;
+    case 'retranscribe':
+      respond(handleRetranscribe());
+      return true;
+    case 'discardAudio':
+      respond(handleDiscardAudio());
+      return true;
     case 'downloadRecording':
       respond(handleDownloadRecording());
       return true;
@@ -258,10 +270,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return false;
 
     case 'pipeline-done':
-      // offscreen 會等這個回覆（ack）才釋放音訊——一定要 sendResponse。
-      // 關閉 offscreen 放在回覆之後、且經過狀態守衛（見 closeOffscreenAfterDone）
+      // offscreen 等這個 ack 才認定結果已送達——一定要 sendResponse。
+      // 5.1 起音訊不隨 ack 釋放、offscreen 也不關閉：使用者可能要重新轉譯。
+      // 真正的清除時機見 handleDiscardAudio 與 offscreen 的 releaseAudio。
       onPipelineDone(message)
-        .then(() => { sendResponse({ ok: true }); closeOffscreenAfterDone(); })
+        .then(() => sendResponse({ ok: true }))
         .catch(() => sendResponse({ ok: false }));
       return true;
 
@@ -340,8 +353,8 @@ async function handleStart() {
       return { success: false, error: (result && result.error) || '啟動錄音失敗。', state };
     }
 
-    // 新的一場：自動保存的去重旗標要歸零
-    await chrome.storage.session.set({ autoSaveDone: false });
+    // 新的一場：自動保存去重旗標、重轉旗標都要歸零
+    await chrome.storage.session.set({ autoSaveDone: false, retranscribing: false });
 
     const newState = await writeState({
       ...DEFAULT_STATE,
@@ -448,7 +461,7 @@ async function handleImportAudio({ files }) {
   }
 
   // 匯入的音檔本來就在使用者電腦上，「完成後也保存錄音檔」再存一份只是重複
-  await chrome.storage.session.set({ autoSaveDone: true });
+  await chrome.storage.session.set({ autoSaveDone: true, retranscribing: false });
 
   const newState = await writeState({
     ...DEFAULT_STATE,
@@ -491,6 +504,89 @@ async function handleRetry() {
     ? { status: 'processing', detail: '重新處理中…', error: null }
     : null
   );
+  return { success: true, state: s };
+}
+
+/**
+ * 用留著的音訊重跑一次轉錄。
+ * 條件與上次相同（temperature 0.1），實務上只有換過模型／API Key 才有意義——
+ * 這點在 popup 的說明文字裡要講清楚，不然使用者會白白燒額度。
+ */
+async function handleRetranscribe() {
+  const state = await reconcileState();
+  if (state.status === 'recording' || state.status === 'processing') {
+    return { success: false, error: '目前正在錄音或處理中，請等它完成。', state };
+  }
+  if (!state.audioKept || !(await offscreenExists())) {
+    const s = await mutateState(cur => cur.audioKept ? { audioKept: false } : null);
+    return {
+      success: false,
+      error: '錄音資料已經不在了（可能已清除，或瀏覽器重新啟動過），無法重新轉譯。',
+      state: s
+    };
+  }
+
+  const settings = await chrome.storage.local.get(['apiKey', 'modelName']);
+  if (!settings.apiKey) {
+    return { success: false, error: '請先在「設定」中輸入 Gemini API Key。', state };
+  }
+  LogLib.info('重新轉譯指令');
+
+  let result = null;
+  try {
+    result = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: 'retranscribe',
+      settings: { apiKey: settings.apiKey, model: settings.modelName || DEFAULT_MODEL }
+    });
+  } catch (e) { /* result 保持 null */ }
+
+  if (!result || !result.success) {
+    return { success: false, error: (result && result.error) || '重新轉譯失敗。', state };
+  }
+
+  // 讓 onPipelineDone 知道這是同一場的重跑，該取代歷史而不是新增一筆
+  await chrome.storage.session.set({ retranscribing: true });
+
+  const s = await writeState({
+    status: 'processing',
+    detail: '重新轉譯中…',
+    transcript: null,
+    warnings: [],
+    error: null,
+    canRetry: false
+  });
+  return { success: true, state: s };
+}
+
+/**
+ * 清除留著的音訊（使用者確認逐字稿沒問題了）。
+ * 檢查與清除都在同一次 mutateState 內原子完成，避免和「開始下一場」互相踩到。
+ */
+async function handleDiscardAudio() {
+  let rejection = null;
+  const s = await mutateState(async (state) => {
+    if (!state.audioKept) {
+      rejection = '目前沒有保留中的錄音。';
+      return null;
+    }
+    if (state.status === 'recording' || state.status === 'processing') {
+      rejection = '目前正在錄音或處理中，不能清除。';
+      return null;
+    }
+    if ((await countLiveDownloads()) > 0) {
+      rejection = '錄音檔還在下載中，請等下載完成再清除。';
+      return null;
+    }
+    try {
+      await chrome.runtime.sendMessage({ target: 'offscreen', type: 'discard-audio' });
+    } catch (e) { /* offscreen 已經不在，那本來就等於清掉了 */ }
+    await closeOffscreen();
+    LogLib.info('使用者清除保留的錄音');
+    return { audioKept: false };
+  });
+
+  if (rejection) return { success: false, error: rejection, state: s };
   return { success: true, state: s };
 }
 
@@ -623,9 +719,6 @@ chrome.downloads.onChanged.addListener((delta) => {
     await chrome.storage.session.set({ pendingDownloads: pending });
     if (pending.length === 0) {
       chrome.runtime.sendMessage({ target: 'offscreen', type: 'revoke-download' }).catch(() => {});
-      // 自動保存時，完成後的關閉會被下載擋下來（見 closeOffscreenAfterDone），
-      // 現在下載結束了才補做
-      closeOffscreenAfterDone();
     }
   });
 });
@@ -643,18 +736,26 @@ async function onPipelineDone({ transcript, warnings, durationSec }) {
 
   // 寫入歷史（storage.local：關瀏覽器也不會消失）
   try {
+    const flag = await chrome.storage.session.get(['retranscribing']);
     const saved = await chrome.storage.local.get(['history', 'modelName']);
     const history = saved.history || [];
-    // 防重複：完成訊息可能因 ack 沒送達而被 offscreen 重送
-    if (!(history[0] && history[0].transcript === transcript)) {
-      history.unshift({
-        id: Date.now(),
-        date: new Date().toISOString(),
-        durationSec: durationSec || 0,
-        model: saved.modelName || DEFAULT_MODEL,
-        transcript,
-        warnings: finalWarnings
-      });
+    const entry = {
+      id: Date.now(),
+      date: new Date().toISOString(),
+      durationSec: durationSec || 0,
+      model: saved.modelName || DEFAULT_MODEL,
+      transcript,
+      warnings: finalWarnings
+    };
+
+    if (flag.retranscribing && history.length > 0) {
+      // 重轉的是「同一場」會議：取代那一筆，不然重跑兩三次就把 10 筆歷史吃光
+      history[0] = entry;
+      await chrome.storage.local.set({ history });
+      await chrome.storage.session.set({ retranscribing: false });
+    } else if (!(history[0] && history[0].transcript === transcript)) {
+      // 防重複：完成訊息可能因 ack 沒送達而被 offscreen 重送
+      history.unshift(entry);
       await chrome.storage.local.set({ history: history.slice(0, HISTORY_LIMIT) });
     }
   } catch (e) {
@@ -670,30 +771,10 @@ async function onPipelineDone({ transcript, warnings, durationSec }) {
     warning: null,
     startTime: null,
     error: null,
-    canRetry: false
+    canRetry: false,
+    // 音訊留在 offscreen 等使用者確認：不滿意可以重新轉譯，滿意再按「清除錄音」
+    audioKept: true
   });
-}
-
-/**
- * 完成後關閉 offscreen（在 ack 送出之後呼叫）。
- * 三道守衛：
- * 1. startInProgress／錄音中／處理中 → 使用者已開始「下一場」，絕不誤殺新的 offscreen
- * 2. 只在 done 才關 → error + 可重試的音訊要留在裡面等重試或下載
- * 3. 還有錄音檔在下載 → 先不關（blob URL 屬於 offscreen，關掉下載就斷了）；
- *    下載全部結束時 downloads.onChanged 會再呼叫一次
- * 就算 SW 在計時器觸發前被回收，殘留的 offscreen 也無害
- * （音訊已釋放、麥克風已關，下次開始錄音會先清掉它）。
- */
-function closeOffscreenAfterDone() {
-  setTimeout(() => {
-    mutateState(async (state) => {
-      if (startInProgress) return null;
-      if (state.status !== 'done') return null;
-      if ((await countLiveDownloads()) > 0) return null;
-      await closeOffscreen();
-      return null;
-    }).catch(() => {});
-  }, 500);
 }
 
 async function onPipelineError({ error, canRetry }) {

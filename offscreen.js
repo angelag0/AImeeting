@@ -30,6 +30,7 @@ let pipelineRunning = false;
 let stopRequested = false;
 let recordingDurationSec = 0;
 let downloadUrls = [];                   // 已建立的 blob URL，下載完成後 revoke
+let retryNote = null;                    // 重新轉譯的提醒（獨立於 recordingWarnings，重轉多次不會疊加）
 
 const WHOLE_TRACK_MAX_SEC = 45 * 60;     // 總長 ≤45 分鐘：整軌一個請求（與會者 A/B 一致性最好）
 const UNIT_TARGET_SEC = 20 * 60;         // 超過 45 分鐘：以 20 分鐘為單位分段轉錄
@@ -119,6 +120,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       );
       return true;
 
+    case 'retranscribe':
+      if (pipelineRunning) {
+        sendResponse({ success: false, error: '正在處理中，請稍候。' });
+        return false;
+      }
+      if (trackSamples('me') + trackSamples('others') === 0) {
+        sendResponse({ success: false, error: '錄音資料已經不在了，無法重新轉譯。' });
+        return false;
+      }
+      settings = message.settings || settings;
+      sendResponse({ success: true });
+      retranscribe().catch(err => {
+        sendToBackground({
+          type: 'pipeline-error',
+          error: '重新轉譯時發生錯誤：' + err.message,
+          canRetry: units.length > 0
+        });
+      });
+      return false;
+
+    case 'discard-audio':
+      releaseAudio();
+      LogLib.info('已清除保留的錄音資料');
+      sendResponse({ success: true });
+      return false;
+
     case 'prepare-download': {
       const files = prepareDownload();
       if (files.length === 0) {
@@ -166,16 +193,9 @@ async function handleStart({ streamId, micDeviceId, settings: s }) {
 
   settings = s;
   LogLib.info(`開始錄音：模型 ${s.model}，麥克風 ${micDeviceId ? '指定裝置' : '系統預設'}`);
-  segments = { me: [], others: [] };
-  recordingWarnings = [];
-  units = [];
+  releaseAudio(); // 上一場若還留著錄音（等重轉），開新的一場就是放棄它
   convertChain = Promise.resolve();
   stopRequested = false;
-  recordingDurationSec = 0;
-  for (const url of downloadUrls) {
-    try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
-  }
-  downloadUrls = [];
 
   recorder = new RecorderLib.DualRecorder({
     streamId,
@@ -371,15 +391,8 @@ async function receiveImportFiles({ files, settings: s }) {
 
 async function processImport(received) {
   // 匯入等於開新的一場：把上一場的殘留全部清乾淨
-  segments = { me: [], others: [] };
-  units = [];
-  recordingWarnings = [];
+  releaseAudio();
   stopRequested = false;
-  recordingDurationSec = 0;
-  for (const url of downloadUrls) {
-    try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
-  }
-  downloadUrls = [];
 
   for (const item of received) {
     const label = item.track === 'me' ? '你的聲音' : '其他與會者';
@@ -638,7 +651,8 @@ async function finishSuccess() {
     cutMap: u.cutMap
   })));
 
-  const warnings = [...recordingWarnings];
+  // 重轉提醒排最前面：使用者一打開就要先看到「這份是怎麼來的」
+  const warnings = retryNote ? [retryNote, ...recordingWarnings] : [...recordingWarnings];
   if (units.some(u => u.truncated)) {
     warnings.push('部分段落的逐字稿達到模型輸出上限，結尾可能被截斷。');
   }
@@ -668,13 +682,45 @@ async function finishSuccess() {
   LogLib.info(`逐字稿完成：${(merged.text || '').length} 字，送達確認 ${acked ? '成功' : '失敗（資料保留，可重試）'}`);
   LogLib.flush(); // 本文件即將被 background 關閉，立刻送出最後一批 log
 
-  if (acked) {
-    // 確認送達，釋放所有音訊（background 隨後會關閉本文件）
-    segments = { me: [], others: [] };
-    units = [];
+  // 音訊「不」釋放：逐字稿做出來了不代表使用者滿意——漏內容、幻聽都要能重新轉譯。
+  // 清除時機改成三種：使用者按「清除錄音」、開始下一場錄音、開始新的匯入。
+  // 沒送達時同樣保留：使用者按「重試」時 runPipeline 會發現全部單位已完成、直接重送結果。
+}
+
+/** 釋放保留的音訊與相關資源（清除錄音、開新的一場都走這裡） */
+function releaseAudio() {
+  segments = { me: [], others: [] };
+  units = [];
+  recordingWarnings = [];
+  retryNote = null;
+  recordingDurationSec = 0;
+  for (const url of downloadUrls) {
+    try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
   }
-  // 沒送達：資料全部保留。background 的看門狗會把狀態轉成可重試，
-  // 使用者按「重試」時 runPipeline 會發現全部單位已完成、直接重送結果。
+  downloadUrls = [];
+}
+
+/**
+ * 用留著的音訊重跑一次轉錄。
+ * 條件與上次相同（模型 temperature 0.1），所以真正有意義的是
+ * 換過模型／API Key 之後重跑，或上次的結果被截斷。
+ */
+async function retranscribe() {
+  LogLib.info('重新轉譯');
+  units = [];
+  buildUnits();
+
+  if (units.length === 0) {
+    sendToBackground({
+      type: 'pipeline-error',
+      error: '兩條音軌都沒有可以轉錄的內容（整場幾乎無聲），重新轉譯也救不回來。',
+      canRetry: false
+    });
+    return;
+  }
+
+  retryNote = '本次為重新轉譯的結果。';
+  await runPipeline();
 }
 
 // ------------------------------------------------------------

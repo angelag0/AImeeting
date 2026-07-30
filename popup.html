@@ -193,6 +193,10 @@
     .speaker-other { background: rgba(59,130,246,0.12); color: var(--blue); }
     .timestamp { color: var(--text-muted); font-size: 11px; font-family: 'Courier New', monospace; margin-right: 4px; }
 
+    .audio-kept { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+    .audio-kept-title { font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 8px; }
+    .audio-kept-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 8px; }
+
     .warn-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
     .warn-item {
       background: var(--amber-bg); border: 1px solid rgba(245,158,11,0.25);
@@ -326,6 +330,21 @@
       <div class="warn-list hidden" id="warnList"></div>
       <div class="transcript-content" id="transcriptContent"></div>
       <div class="feedback hidden" id="copyFeedback">✓ 已複製到剪貼簿</div>
+
+      <!-- 錄音保留區：逐字稿完成後音訊仍留在記憶體，讓使用者確認後再決定 -->
+      <div class="audio-kept hidden" id="audioKeptBox">
+        <div class="audio-kept-title" id="audioKeptTitle">🎧 這場的錄音還留著</div>
+        <div class="audio-kept-actions">
+          <button class="btn-icon" id="retranscribeBtn">🔄 重新轉譯</button>
+          <button class="btn-icon" id="downloadAudioBtn">⬇ 下載錄音檔</button>
+          <button class="btn-icon danger" id="discardAudioBtn">🗑️ 清除錄音</button>
+        </div>
+        <div class="hint">
+          「重新轉譯」用同樣條件重跑一次，<strong>換過模型或 API Key 之後才有意義</strong>。
+          錄音只留在記憶體，關掉 Chrome 或開始下一場錄音就會清除。
+        </div>
+        <div class="feedback hidden" id="audioFeedback"></div>
+      </div>
     </section>
 
     <!-- ===== History ===== -->

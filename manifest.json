@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Meet 逐字稿助手 V5",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "Google Meet 雙軌分離錄音 + Gemini AI 中文逐字稿（分段防當、失敗可重試可下載、可匯入音檔補做、可選麥克風）",
   "permissions": [
     "activeTab",
