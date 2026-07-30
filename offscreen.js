@@ -9,6 +9,9 @@
 // 音訊備援：所有段落的 PCM 都保留在這裡，直到逐字稿全部成功才釋放。
 // 任何失敗都可以「只重跑失敗的段落」或「下載錄音檔」。
 //
+// 匯入音檔（import.html 選檔）也走進這裡：讀成 PCM 塞進 segments 之後，
+// 分組、轉錄、合併、重試全部沿用錄音那條路徑，不另開分支。
+//
 // 與 background 的通訊全部經 chrome.runtime 訊息（offscreen 不能直接
 // 用 storage / badge / downloads，一律由 background 代理）。
 // ============================================================
@@ -95,6 +98,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
       return false;
 
+    case 'import-audio':
+      // 先把檔案「收進來」再回覆：blob URL 屬於匯入分頁，回覆等於放行它關閉，
+      // 所以 fetch 一定要在 sendResponse 之前完成。後面的解碼與轉錄不 await——
+      // 那段可能要跑十幾分鐘，訊息通道不能一直吊著。
+      receiveImportFiles(message).then(
+        received => {
+          sendResponse({ success: true });
+          // 用雙引數的 then：這一段的錯誤走自己的 pipeline-error，
+          // 絕不能掉到下面的 rejection 分支去二次呼叫 sendResponse
+          processImport(received).catch(err => {
+            sendToBackground({
+              type: 'pipeline-error',
+              error: err.message,
+              canRetry: units.length > 0
+            });
+          });
+        },
+        err => sendResponse({ success: false, error: err.message })
+      );
+      return true;
+
     case 'prepare-download': {
       const files = prepareDownload();
       if (files.length === 0) {
@@ -176,7 +200,7 @@ function onRecorderEvent(type, payload) {
       // 轉檔序列化：一次只解一段，順序即到達順序
       convertChain = convertChain.then(async () => {
         try {
-          const res = await AudioLib.webmToPcm(payload.blob);
+          const res = await AudioLib.decodeToPcm(payload.blob);
           if (res) {
             segments[payload.track].push({
               index: payload.index,
@@ -303,6 +327,120 @@ function trackSamples(track) {
 
 function trackPeak(track) {
   return segments[track].reduce((a, s) => Math.max(a, s.maxAbs), 0);
+}
+
+// ------------------------------------------------------------
+// 匯入音檔（用下載回來的錄音檔補做逐字稿）
+// ------------------------------------------------------------
+// 音訊一旦讀成 PCM 塞進 segments，後面就跟錄音走「完全同一條路」：
+// buildUnits 的 VAD 剪靜音與分段、runPipeline 的上傳轉錄與失敗重試、
+// finishSuccess 的雙軌合併全部沿用，不另開分支。
+// ------------------------------------------------------------
+
+/** 把匯入分頁的 blob URL 取回成 Blob；回覆之後那些 URL 就可能失效了 */
+async function receiveImportFiles({ files, settings: s }) {
+  if (recorder && recorder.active) {
+    throw new Error('正在錄音中，請先結束這場錄音再匯入。');
+  }
+  if (pipelineRunning) {
+    throw new Error('上一場的逐字稿還在處理中，請等它跑完。');
+  }
+  if (units.some(u => u.status !== 'done')) {
+    throw new Error('上一場還有未完成的逐字稿，請先按「重試」完成或按「放棄」。');
+  }
+
+  const list = files || [];
+  if (list.length === 0) throw new Error('沒有收到任何音檔。');
+
+  const received = [];
+  for (const f of list) {
+    let blob = null;
+    try {
+      blob = await (await fetch(f.url)).blob();
+    } catch (e) {
+      throw new Error(`讀取「${f.name}」失敗（匯入分頁可能已經關閉），請重新選檔再試一次。`);
+    }
+    if (!blob || blob.size === 0) throw new Error(`「${f.name}」是空檔案。`);
+    received.push({ track: f.track, name: f.name, blob });
+  }
+
+  settings = s || settings;
+  LogLib.info(`匯入音檔：收到 ${received.length} 個檔案，共 ${Math.round(received.reduce((a, r) => a + r.blob.size, 0) / 1048576)}MB`);
+  return received;
+}
+
+async function processImport(received) {
+  // 匯入等於開新的一場：把上一場的殘留全部清乾淨
+  segments = { me: [], others: [] };
+  units = [];
+  recordingWarnings = [];
+  stopRequested = false;
+  recordingDurationSec = 0;
+  for (const url of downloadUrls) {
+    try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+  }
+  downloadUrls = [];
+
+  for (const item of received) {
+    const label = item.track === 'me' ? '你的聲音' : '其他與會者';
+    progress(`正在讀取音檔：${label}…`);
+
+    // 進度每滿一成才回報一次：大檔案掃描會觸發幾十次回呼，
+    // 每次都寫狀態只是徒增負擔（但要有動靜，看門狗才不會誤判卡死）
+    let lastTenth = -1;
+    let res = null;
+    try {
+      res = await AudioLib.audioFileToPcm(item.blob, (p) => {
+        const tenth = Math.floor(p * 10);
+        if (tenth > lastTenth) {
+          lastTenth = tenth;
+          progress(`正在讀取音檔：${label}…${tenth * 10}%`);
+        }
+      });
+    } catch (e) {
+      throw new Error(
+        `「${item.name}」無法讀取（${e.message}）。`
+        + '請確認它是本工具下載的 WAV 錄音檔，或是常見的 mp3／m4a 音檔。'
+      );
+    }
+    if (!res || res.samples === 0) {
+      throw new Error(`「${item.name}」裡沒有可用的音訊資料，請換一個檔案。`);
+    }
+
+    segments[item.track].push({
+      index: 0,
+      pcmBlob: res.pcmBlob,
+      samples: res.samples,
+      maxAbs: res.maxAbs,
+      frameRms: res.frameRms
+    });
+    LogLib.info(`匯入解碼完成：${item.track}，${fmtSec(res.samples / AudioLib.SAMPLE_RATE)}，峰值 ${res.maxAbs.toFixed(3)}`);
+  }
+
+  const meSamples = trackSamples('me');
+  const otSamples = trackSamples('others');
+  recordingDurationSec = Math.round(Math.max(meSamples, otSamples) / AudioLib.SAMPLE_RATE);
+
+  if (meSamples === 0 && otSamples === 0) {
+    sendToBackground({
+      type: 'pipeline-error',
+      error: '匯入的音檔沒有任何聲音資料。',
+      canRetry: false
+    });
+    return;
+  }
+
+  // 只匯入單軌是正常用法（例如只想補做對方那軌），不必警告；
+  // 但「有匯入卻整段幾乎無聲」通常是選錯檔，要講出來
+  for (const item of received) {
+    if (trackPeak(item.track) < TRACK_SILENT_PEAK) {
+      recordingWarnings.push(`「${item.name}」整段幾乎無聲，可能選錯檔案了。`);
+    }
+  }
+  recordingWarnings.push('本場逐字稿由匯入的音檔產生（非即時錄音）。');
+
+  buildUnits();
+  await runPipeline();
 }
 
 // ------------------------------------------------------------

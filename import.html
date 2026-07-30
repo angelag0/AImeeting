@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <title>匯入音檔轉逐字稿 — Meet 逐字稿助手</title>
+  <style>
+    /* 設計語言沿用 popup.html；這裡是分頁，寬度放寬到 640px */
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    :root {
+      --bg-primary: #0a0a1a;
+      --bg-card: rgba(255, 255, 255, 0.035);
+      --bg-input: rgba(0, 0, 0, 0.35);
+      --border: rgba(255, 255, 255, 0.07);
+      --text: #f1f5f9;
+      --text-secondary: #94a3b8;
+      --text-muted: #64748b;
+      --red: #ef4444;
+      --blue: #3b82f6;
+      --blue-dark: #2563eb;
+      --blue-glow: rgba(59, 130, 246, 0.35);
+      --green: #10b981;
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.12);
+    }
+
+    body {
+      min-height: 100vh;
+      background: var(--bg-primary);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+      font-size: 14px;
+      line-height: 1.6;
+      padding: 40px 20px;
+    }
+
+    .wrap { max-width: 640px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+
+    header { text-align: center; padding-bottom: 4px; }
+    .logo { font-size: 44px; }
+    h1 { font-size: 22px; font-weight: 700; margin-top: 6px; }
+    .subtitle { font-size: 13px; color: var(--text-muted); margin-top: 6px; line-height: 1.7; }
+
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 20px 22px;
+    }
+    .card h2 { font-size: 14px; color: var(--text-secondary); margin-bottom: 14px; font-weight: 600; }
+
+    .file-row { display: flex; flex-direction: column; gap: 6px; margin-bottom: 18px; }
+    .file-row:last-of-type { margin-bottom: 0; }
+    .file-row label { font-size: 13px; font-weight: 600; }
+    .file-row .desc { font-size: 12px; color: var(--text-muted); }
+    input[type="file"] {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 12px;
+      color: var(--text-secondary);
+      font-size: 13px;
+      font-family: inherit;
+      width: 100%;
+      cursor: pointer;
+    }
+    input[type="file"]::file-selector-button {
+      background: rgba(255,255,255,0.08);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--text-secondary);
+      padding: 5px 12px;
+      margin-right: 12px;
+      font-family: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    input[type="file"]::file-selector-button:hover { background: rgba(255,255,255,0.14); color: var(--text); }
+    .file-info { font-size: 12px; color: var(--green); min-height: 18px; }
+    .file-info.warn { color: var(--amber); }
+
+    .btn {
+      border: none; border-radius: 10px; padding: 13px 20px;
+      font-size: 15px; font-weight: 600; font-family: inherit; cursor: pointer;
+      background: linear-gradient(135deg, var(--blue-dark), var(--blue));
+      color: white; width: 100%;
+      transition: all 0.2s ease;
+    }
+    .btn:hover:not(:disabled) { box-shadow: 0 4px 20px var(--blue-glow); transform: translateY(-1px); }
+    .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+    .btn-sub {
+      background: rgba(255,255,255,0.06); border: 1px solid var(--border);
+      border-radius: 8px; cursor: pointer; font-size: 13px; padding: 8px 16px;
+      color: var(--text-secondary); font-family: inherit; width: auto;
+    }
+    .btn-sub:hover { background: rgba(255,255,255,0.12); color: var(--text); }
+
+    .note {
+      background: var(--amber-bg); border: 1px solid rgba(245,158,11,0.25);
+      border-radius: 8px; padding: 10px 14px; font-size: 12px; color: var(--amber);
+      line-height: 1.7;
+    }
+
+    .status { display: flex; align-items: center; gap: 12px; }
+    .spinner {
+      width: 22px; height: 22px; border: 3px solid var(--border);
+      border-top-color: var(--blue); border-radius: 50%;
+      animation: spin 0.7s linear infinite; flex-shrink: 0;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .status p { font-size: 14px; color: var(--text-secondary); }
+
+    .result-icon { font-size: 20px; }
+    .done-card { border-color: rgba(16,185,129,0.3); background: rgba(16,185,129,0.06); }
+    .done-card h2 { color: var(--green); font-size: 16px; }
+    .error-card { border-color: rgba(239,68,68,0.25); background: rgba(239,68,68,0.07); }
+    .error-card p { color: var(--red); font-size: 14px; }
+    .actions { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
+
+    .transcript {
+      background: var(--bg-input); border: 1px solid var(--border); border-radius: 8px;
+      padding: 14px; max-height: 420px; overflow-y: auto; font-size: 13px; line-height: 1.9;
+      white-space: pre-wrap; word-break: break-word; margin-top: 12px;
+    }
+    .warn-item {
+      background: var(--amber-bg); border: 1px solid rgba(245,158,11,0.25);
+      border-radius: 6px; padding: 7px 12px; font-size: 12px; color: var(--amber);
+      margin-top: 8px; line-height: 1.6;
+    }
+    .feedback { font-size: 13px; color: var(--green); margin-top: 10px; display: none; }
+    .feedback.show { display: block; }
+
+    .hidden { display: none !important; }
+
+    ::-webkit-scrollbar { width: 7px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 4px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+
+    <header>
+      <div class="logo">📁</div>
+      <h1>匯入音檔轉逐字稿</h1>
+      <p class="subtitle">
+        把之前「⬇ 下載錄音檔」存下來的 WAV 檔選進來，重新轉成逐字稿。<br>
+        兩軌都選的話，會像正常錄音一樣合併成一份、標好【我】與【與會者】。
+      </p>
+    </header>
+
+    <!-- ===== 選檔 ===== -->
+    <section class="card" id="pickCard">
+      <h2>選擇音檔（兩個都選、或只選一個都可以）</h2>
+
+      <div class="file-row">
+        <label for="fileMe">🎤 你的聲音</label>
+        <div class="desc">檔名通常是 <strong>Meet錄音_我的聲音_日期.wav</strong></div>
+        <input type="file" id="fileMe" accept="audio/*,.wav,.mp3,.m4a,.webm">
+        <div class="file-info" id="infoMe"></div>
+      </div>
+
+      <div class="file-row">
+        <label for="fileOthers">🔊 其他與會者</label>
+        <div class="desc">檔名通常是 <strong>Meet錄音_其他與會者_日期.wav</strong></div>
+        <input type="file" id="fileOthers" accept="audio/*,.wav,.mp3,.m4a,.webm">
+        <div class="file-info" id="infoOthers"></div>
+      </div>
+    </section>
+
+    <button class="btn" id="startBtn" disabled>🚀 開始轉譯</button>
+
+    <div class="note" id="pickNote">
+      轉譯過程與正常錄音相同：先剪掉長靜音，再上傳 Gemini 轉錄。
+      一小時的錄音大約需要 5～15 分鐘，完成後會自動存進「歷史紀錄」。
+    </div>
+
+    <!-- ===== 處理中 ===== -->
+    <section class="card hidden" id="processingCard">
+      <div class="status">
+        <div class="spinner"></div>
+        <p id="processingText">正在讀取音檔…</p>
+      </div>
+      <div class="note" style="margin-top:14px;" id="processingNote">
+        ⚠️ 正在讀取檔案，<strong>請先不要關閉這個分頁</strong>。
+      </div>
+    </section>
+
+    <!-- ===== 完成 ===== -->
+    <section class="card done-card hidden" id="doneCard">
+      <h2><span class="result-icon">✅</span> 逐字稿完成，已存進歷史紀錄</h2>
+      <div id="doneWarnings"></div>
+      <div class="transcript" id="transcriptBox"></div>
+      <div class="actions">
+        <button class="btn-sub" id="copyBtn">📋 複製逐字稿</button>
+        <button class="btn-sub" id="downloadTxtBtn">⬇ 下載 .txt</button>
+        <button class="btn-sub" id="againBtn">📁 再匯入一份</button>
+      </div>
+      <div class="feedback" id="copyFeedback">✓ 已複製到剪貼簿</div>
+    </section>
+
+    <!-- ===== 錯誤 ===== -->
+    <section class="card error-card hidden" id="errorCard">
+      <p><span class="result-icon">❌</span> <span id="errorText"></span></p>
+      <div class="actions">
+        <button class="btn-sub hidden" id="retryBtn">🔄 重試</button>
+        <button class="btn-sub" id="resetBtn">↩ 重新選檔</button>
+      </div>
+    </section>
+
+  </div>
+
+  <script src="lib/logger.js"></script>
+  <script src="lib/audio.js"></script>
+  <script src="import.js"></script>
+</body>
+</html>

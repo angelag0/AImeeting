@@ -16,9 +16,12 @@ Chrome MV3 擴充功能：Google Meet 會議雙軌錄音（麥克風＝「我」
 | `lib/merge.js` | 逐字稿解析、時間戳還原（cutMap）、雙軌合併（純函式可 Node 測） |
 | `lib/logger.js` | 跨情境除錯記錄（storage.local 環形緩衝，popup 一鍵匯出） |
 | `popup.html` / `popup.js` | 使用者介面（設定、錄音控制、逐字稿、歷史） |
+| `import.html` / `import.js` | 匯入音檔的選檔分頁——popup 一失焦就關，開不了檔案選擇視窗 |
 | `使用說明.md` | 給**非技術使用者**的操作手冊，維持白話 |
 
-訊息流：popup ↔ background ↔ offscreen，全部走 `chrome.runtime` message，以 `target` 欄位路由。
+訊息流：popup／import ↔ background ↔ offscreen，全部走 `chrome.runtime` message，
+以 `target` 欄位路由。匯入的音訊走 blob URL 由 offscreen 自己 fetch（訊息只能帶 JSON），
+offscreen「收完檔案」才回覆——回覆等於放行匯入分頁關閉。
 
 ## 必守約束
 

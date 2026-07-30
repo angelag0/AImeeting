@@ -31,6 +31,7 @@ const el = {
   timer: document.getElementById('timer'),
   startBtn: document.getElementById('startBtn'),
   stopBtn: document.getElementById('stopBtn'),
+  importBtn: document.getElementById('importBtn'),
   recWarning: document.getElementById('recWarning'),
   recWarningText: document.getElementById('recWarningText'),
   micPermBanner: document.getElementById('micPermBanner'),
@@ -92,7 +93,7 @@ async function refreshState() {
 document.addEventListener('DOMContentLoaded', async () => {
   const settings = await chrome.storage.local.get(['apiKey', 'modelName', 'micDeviceId', 'saveRecording']);
   if (settings.apiKey) el.apiKey.value = settings.apiKey;
-  el.modelName.value = settings.modelName || DEFAULT_MODEL;
+  setModelValue(settings.modelName);
   el.saveRecording.checked = !!settings.saveRecording;
 
   await refreshMicList(settings.micDeviceId || '');
@@ -126,11 +127,10 @@ function bindEvents() {
   el.saveBtn.addEventListener('click', async () => {
     await chrome.storage.local.set({
       apiKey: el.apiKey.value.trim(),
-      modelName: el.modelName.value.trim() || DEFAULT_MODEL,
+      modelName: el.modelName.value || DEFAULT_MODEL,
       micDeviceId: el.micSelect.value || '',
       saveRecording: el.saveRecording.checked
     });
-    el.modelName.value = el.modelName.value.trim() || DEFAULT_MODEL;
     showFeedback(el.saveFeedback);
   });
 
@@ -143,6 +143,7 @@ function bindEvents() {
 
   el.exportLogBtn.addEventListener('click', exportDebugLog);
   el.micTestBtn.addEventListener('click', toggleMicTest);
+  el.importBtn.addEventListener('click', openImportPage);
   el.startBtn.addEventListener('click', handleStart);
   el.stopBtn.addEventListener('click', handleStop);
   el.copyBtn.addEventListener('click', handleCopy);
@@ -157,6 +158,27 @@ function bindEvents() {
 function toggleSection(toggle, body) {
   body.classList.toggle('collapsed');
   toggle.querySelector('.chevron').classList.toggle('rotated');
+}
+
+/**
+ * 套用已存的模型設定。
+ * 不在選單裡的值（舊版帶過來的、或手動改過 storage 的）要補一個選項——
+ * 否則 select 會靜默變成第一項，使用者按下「儲存設定」就把設定改掉了。
+ */
+function setModelValue(value) {
+  const v = (value || '').trim() || DEFAULT_MODEL;
+  if (!Array.from(el.modelName.options).some(o => o.value === v)) {
+    const opt = document.createElement('option');
+    opt.value = v;
+    opt.textContent = `目前設定：${v}`;
+    el.modelName.appendChild(opt);
+  }
+  el.modelName.value = v;
+}
+
+/** 匯入音檔要開檔案選擇視窗，popup 一失焦就關了——跟麥克風授權一樣走獨立分頁 */
+function openImportPage() {
+  chrome.tabs.create({ url: chrome.runtime.getURL('import.html') });
 }
 
 // ============================================================

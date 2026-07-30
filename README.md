@@ -13,6 +13,8 @@ Chrome 擴充功能（Manifest V3）：在 Google Meet 開會時雙軌錄音—�
 - VAD 靜音剪除：長靜音不送模型，根治「沒說話卻生出逐字稿」的幻聽問題，也省流量與額度。
 - 分段防當：每 10 分鐘一段錄音、offscreen document 常駐處理，瀏覽器分頁關閉／麥克風斷線都有補救路徑。
 - 失敗可重試：轉錄失敗時錄音都還在，可續跑或下載 WAV 自救；429/503 自動退避重試。
+- 音檔匯入：下載的 WAV（或 mp3／m4a）可事後重新轉譯，走的是與錄音完全相同的管線——
+  一樣剪靜音、分段、雙軌合併、失敗可重試。
 - 免付費：使用 Gemini 免費額度（預設模型 `gemini-flash-latest`）。
 
 ## 開發
@@ -39,6 +41,7 @@ manifest.json        擴充功能宣告（MV3）
 background.js        Service Worker：狀態機、badge、下載、看門狗
 offscreen.html/js    錄音與轉錄核心引擎（常駐 offscreen document）
 popup.html/js        使用者介面
+import.html/js       匯入音檔的選檔分頁（popup 失焦即關，開不了檔案選擇視窗）
 permission.html/js   麥克風授權備援頁
 lib/                 錄音、轉檔、VAD、Gemini 呼叫、合併、記錄（純函式可 Node 測）
 tests/               純函式測試

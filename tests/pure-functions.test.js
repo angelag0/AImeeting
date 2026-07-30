@@ -2,7 +2,8 @@
 // tests/pure-functions.test.js — 純函式測試（node 直接跑，零相依）
 // ============================================================
 // 涵蓋：VAD 區間偵測與剪除規劃、跨段 PCM 切片、
-//       時間戳「濃縮 → 原始」還原、雙軌合併排序。
+//       時間戳「濃縮 → 原始」還原、雙軌合併排序、
+//       WAV 檔頭解析與 PCM 統計（匯入音檔用）。
 // 執行：node tests/pure-functions.test.js
 // ============================================================
 
@@ -76,6 +77,76 @@ const m2 = MergeLib.mergeUnits([
     cutMap, text: '[0:10] 第二單位的發言' } // 濃縮 71.5s → 原始 368.5s ≈ [6:08]/[6:09]
 ]);
 assert(/^\[6:0[89]\]/.test(m2.text), `第二單位時間戳還原正確（${m2.text.split('】')[0]}】）`);
+
+console.log('== parseWavHeader 檔頭解析 ==');
+const ownHeader = AudioLib.parseWavHeader(AudioLib.wavHeader(SR, SR)); // 1 秒份
+assert(ownHeader !== null, '認得本工具自己產生的 WAV 檔頭');
+assert(ownHeader.audioFormat === 1 && ownHeader.channels === 1 && ownHeader.bitsPerSample === 16,
+  '格式＝PCM／單聲道／16-bit');
+assert(ownHeader.sampleRate === SR, `取樣率 ${ownHeader.sampleRate}`);
+assert(ownHeader.dataOffset === 44 && ownHeader.dataBytes === SR * 2,
+  `data 位於 byte 44、長度 ${ownHeader.dataBytes}`);
+
+/** 造一個 fmt 與 data 之間夾了 LIST chunk 的檔頭（別的程式存的 WAV 常這樣） */
+function wavWithExtraChunk(extraSize) {
+  const pad = extraSize % 2; // chunk 長度為奇數時後面補 1 byte
+  const total = 12 + 8 + 16 + 8 + extraSize + pad + 8;
+  const buf = new ArrayBuffer(total);
+  const v = new DataView(buf);
+  const str = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, total - 8, true); str(8, 'WAVE');
+  str(12, 'fmt '); v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, SR, true); v.setUint32(28, SR * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  let pos = 36;
+  str(pos, 'LIST'); v.setUint32(pos + 4, extraSize, true);
+  pos += 8 + extraSize + pad;
+  str(pos, 'data'); v.setUint32(pos + 4, 999, true);
+  return { buf, dataOffset: pos + 8 };
+}
+
+const evenChunk = wavWithExtraChunk(10);
+const evenInfo = AudioLib.parseWavHeader(evenChunk.buf);
+assert(evenInfo && evenInfo.dataOffset === evenChunk.dataOffset,
+  `跳過中間的 LIST chunk 找到 data（offset ${evenInfo && evenInfo.dataOffset}）`);
+
+const oddChunk = wavWithExtraChunk(9);
+const oddInfo = AudioLib.parseWavHeader(oddChunk.buf);
+assert(oddInfo && oddInfo.dataOffset === oddChunk.dataOffset,
+  `chunk 長度為奇數時有處理補齊位元組（offset ${oddInfo && oddInfo.dataOffset}）`);
+
+assert(AudioLib.parseWavHeader(new ArrayBuffer(64)) === null, '不是 WAV 回傳 null');
+assert(AudioLib.parseWavHeader(new ArrayBuffer(8)) === null, '檔頭太短回傳 null');
+
+console.log('== pcmStats 振幅與 RMS ==');
+const pcm = new Int16Array(F * 3);
+for (let i = F; i < F * 2; i++) pcm[i] = 16384;      // 第 2 框：半幅
+for (let i = F * 2; i < F * 3; i++) pcm[i] = 8192;   // 第 3 框：四分之一幅
+const st = AudioLib.pcmStats(pcm);
+assert(st.frameRms.length === 3, `3 個 0.5 秒框（實際 ${st.frameRms.length}）`);
+assert(st.frameRms[0] === 0, '靜音框 RMS = 0');
+assert(Math.abs(st.frameRms[1] - 0.5) < 0.001, `半幅框 RMS ≈ 0.5（${st.frameRms[1].toFixed(3)}）`);
+assert(Math.abs(st.maxAbs - 0.5) < 0.001, `最大振幅 ≈ 0.5（${st.maxAbs.toFixed(3)}）`);
+
+// 匯入時是分塊掃描大檔案的，串接結果必須與整段一次算完相同
+const chunkA = AudioLib.pcmStats(pcm.subarray(0, F * 2));
+const chunkB = AudioLib.pcmStats(pcm.subarray(F * 2));
+const joined = [...chunkA.frameRms, ...chunkB.frameRms];
+assert(joined.length === st.frameRms.length && joined.every((x, i) => Math.abs(x - st.frameRms[i]) < 1e-6),
+  '分塊掃描串接後與整段一次算完相同');
+
+const tail = new Int16Array(F + 4000);
+for (let i = F; i < F + 4000; i++) tail[i] = 32767;
+const tailSt = AudioLib.pcmStats(tail);
+assert(tailSt.frameRms.length === 2, '不足一框的尾巴也算一框');
+assert(Math.abs(tailSt.frameRms[1] - 1) < 0.01, `尾框 RMS 以實際樣本數計算（${tailSt.frameRms[1].toFixed(3)}）`);
+
+// VAD 吃得下 pcmStats 的輸出（匯入的音檔就是靠這條路徑做剪靜音）
+const importSeg = [{ samples: pcm.length, frameRms: st.frameRms }];
+const importIv = AudioLib.speechIntervals(importSeg, 0.005);
+assert(importIv.length === 1 && importIv[0].start === F && importIv[0].end === F * 3,
+  '匯入音檔的統計可直接餵給 VAD，抓出第 2～3 框為有聲');
 
 console.log(failures === 0 ? '\n全部通過 ✅' : `\n${failures} 項失敗 ❌`);
 process.exit(failures === 0 ? 0 : 1);

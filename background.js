@@ -212,6 +212,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'retryFailed':
       respond(handleRetry());
       return true;
+    case 'importAudio':
+      respond(handleImportAudio(message));
+      return true;
     case 'downloadRecording':
       respond(handleDownloadRecording());
       return true;
@@ -393,6 +396,66 @@ async function handleStop() {
     : null
   );
   return { success: true, state: s };
+}
+
+/**
+ * 匯入音檔轉逐字稿（來自 import.html 分頁）。
+ * files 只帶 blob URL 字串——真正的音訊由 offscreen 自己 fetch 回來，
+ * SW 不碰音訊（它隨時會被回收，扛不住幾百 MB）。
+ */
+async function handleImportAudio({ files }) {
+  const state = await reconcileState();
+  if (state.status === 'recording' || state.status === 'processing') {
+    return { success: false, error: '目前正在錄音或處理中，請等它完成再匯入。', state };
+  }
+  if (state.status === 'error' && state.canRetry) {
+    return {
+      success: false,
+      error: '上一場的錄音還在等待處理。請先到小視窗按「重試」完成它，或按「放棄」清除後再匯入。',
+      state
+    };
+  }
+  if (!files || files.length === 0) {
+    return { success: false, error: '請至少選擇一個音檔。', state };
+  }
+
+  const settings = await chrome.storage.local.get(['apiKey', 'modelName']);
+  if (!settings.apiKey) {
+    return { success: false, error: '請先在小視窗的「⚙️ 設定」中輸入 Gemini API Key。', state };
+  }
+  const model = settings.modelName || DEFAULT_MODEL;
+  LogLib.info(`匯入音檔指令：${files.length} 個檔案，模型 ${model}`);
+
+  // 舊的 offscreen（上一場已結束）先關掉，確保乾淨開場
+  if (await offscreenExists()) await closeOffscreen();
+  await ensureOffscreen();
+
+  let result = null;
+  try {
+    result = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: 'import-audio',
+      files,
+      settings: { apiKey: settings.apiKey, model }
+    });
+  } catch (e) {
+    result = { success: false, error: '無法聯繫處理程序：' + e.message };
+  }
+
+  if (!result || !result.success) {
+    await closeOffscreen();
+    return { success: false, error: (result && result.error) || '匯入失敗。', state };
+  }
+
+  // 匯入的音檔本來就在使用者電腦上，「完成後也保存錄音檔」再存一份只是重複
+  await chrome.storage.session.set({ autoSaveDone: true });
+
+  const newState = await writeState({
+    ...DEFAULT_STATE,
+    status: 'processing',
+    detail: '正在讀取音檔…'
+  });
+  return { success: true, state: newState };
 }
 
 async function handleRetry() {

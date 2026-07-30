@@ -2,7 +2,7 @@
 <html lang="zh-TW">
 <head>
   <meta charset="UTF-8">
-  <title>Meet 逐字稿助手 V4</title>
+  <title>Meet 逐字稿助手 V5</title>
   <style>
     /* ============================================================
        Design System — Premium Dark Mode（沿用 V3 設計語言）
@@ -141,6 +141,8 @@
     .btn-icon.danger { color: var(--red); border-color: rgba(239,68,68,0.3); }
 
     .controls { display: flex; gap: 8px; margin-top: 12px; }
+    .import-row { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+    .import-row .hint { flex: 1; }
 
     .status-bar { display: flex; align-items: center; gap: 8px; }
     .status-dot {
@@ -229,7 +231,7 @@
     <!-- ===== Header ===== -->
     <header>
       <div class="logo">🎙️</div>
-      <h1>Meet 逐字稿助手 V4</h1>
+      <h1>Meet 逐字稿助手 V5</h1>
       <p class="subtitle">雙軌分離 · 分段防當 · 失敗可重試</p>
     </header>
 
@@ -246,12 +248,11 @@
         </div>
         <div class="input-group">
           <label for="modelName">模型名稱</label>
-          <input type="text" id="modelName" list="modelOptions" value="gemini-flash-latest" placeholder="gemini-flash-latest">
-          <datalist id="modelOptions">
-            <option value="gemini-flash-latest">預設（自動指向最新版 Flash，永不過期、少 503）</option>
-            <option value="gemini-3.5-flash">備用（固定版本，2026-07-12 已實測音訊轉錄 OK）</option>
-            <option value="gemini-3.1-flash-lite">備用（輕量版）</option>
-          </datalist>
+          <select id="modelName">
+            <option value="gemini-flash-latest">預設：gemini-flash-latest（自動指向最新版，最少 503）</option>
+            <option value="gemini-3.5-flash">備用：gemini-3.5-flash（固定版本）</option>
+            <option value="gemini-3.1-flash-lite">備用：gemini-3.1-flash-lite（輕量版）</option>
+          </select>
         </div>
         <div class="input-group">
           <label for="micSelect">麥克風（錄「你的聲音」用）</label>
@@ -299,6 +300,10 @@
       <div class="controls">
         <button class="btn btn-start" id="startBtn">🔴 開始錄製</button>
         <button class="btn btn-stop" id="stopBtn" disabled>⏹ 結束錄製</button>
+      </div>
+      <div class="import-row">
+        <button class="btn-icon" id="importBtn">📁 匯入音檔</button>
+        <span class="hint">用之前下載的錄音檔（WAV）補做逐字稿</span>
       </div>
     </section>
 
