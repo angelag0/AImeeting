@@ -1,8 +1,13 @@
-# AIMeeting — Meet 逐字稿助手（Chrome 擴充功能）
+# AIMeeting — 雙軌錄音逐字稿助手（Chrome 擴充功能）
 
-Chrome MV3 擴充功能：Google Meet 會議雙軌錄音（麥克風＝「我」、分頁音訊＝「其他與會者」），
+Chrome MV3 擴充功能：雙軌錄音（麥克風＝「我」、分頁音訊＝「其他與會者」），
 結束後上傳 Gemini API 轉成繁體中文逐字稿，依時間戳合併雙軌。
 純 vanilla JS、無建置流程、無外部相依，`chrome://extensions` 「載入未封裝項目」即可執行。
+
+**錄哪個分頁不設限**（5.3 起）：tabCapture 抓的是分頁自己的聲音，與網站無關——
+Meet、Teams 網頁版、YouTube 都一樣。只擋 `chrome://` 之類真的錄不到的頁面
+（`isCapturableUrl`），防呆改由 UI 一直顯示「正在錄／即將錄製哪個分頁」承擔。
+不需要逐字稿時有「只錄音」模式（`recordOnly`）：停止後直接下載 WAV，完全不碰 Gemini。
 
 ## 架構地圖（動工前先讀）
 
@@ -10,7 +15,7 @@ Chrome MV3 擴充功能：Google Meet 會議雙軌錄音（麥克風＝「我」
 |---|---|
 | `background.js` | Service Worker 薄協調層：狀態機唯一寫入者（storage.session）、badge、下載、看門狗。**不碰音訊與 Gemini API** |
 | `offscreen.js` | 總指揮：錄音、轉檔、VAD 剪靜音、上傳、轉錄、合併全在這裡（offscreen document 不受 SW 30 秒閒置回收影響） |
-| `lib/recorder.js` | 雙軌分段錄音引擎（10 分鐘一段、斷線補靜音、麥克風監測） |
+| `lib/recorder.js` | 雙軌分段錄音引擎（10 分鐘一段、斷線補靜音、麥克風監測、暫停／繼續） |
 | `lib/audio.js` | webm→PCM/WAV 轉檔、VAD 靜音偵測（純函式可 Node 測） |
 | `lib/gemini.js` | Gemini Files API 上傳 + generateContent、429/503/5xx 重試矩陣、提示詞 |
 | `lib/merge.js` | 逐字稿解析、時間戳還原（cutMap）、雙軌合併（純函式可 Node 測） |
@@ -37,7 +42,10 @@ offscreen「收完檔案」才回覆——回覆等於放行匯入分頁關閉�
    offscreen 的 `releaseAudio()`。
 5. **狀態一律經 background 的 `mutateState` 序列化佇列**讀改寫，不得繞過
    （並發訊息互相蓋寫是 V3 時代的災難來源）。
-6. 對使用者可見的改動，三件事一起做：`manifest.json` 版本號遞增、
+6. **兩軌的時間軸必須同進同退**。暫停、斷線補靜音、空白段補靜音全部服從這條：
+   長度一律用 `recorder.clockMs()`（暫停期間不前進）計算，不要用 `Date.now()` 相減。
+   只有一軌被拉長，逐字稿的雙軌合併就會整段錯開，而且極難事後察覺。
+7. 對使用者可見的改動，三件事一起做：`manifest.json` 版本號遞增、
    `CHANGELOG.md` 補條目、必要時更新 `使用說明.md`。
 
 ## 驗證（改動後必跑）
@@ -47,7 +55,7 @@ node tests/pure-functions.test.js                         # 純函式測試
 for f in *.js lib/*.js tests/*.js; do node --check "$f"; done   # 語法檢查
 ```
 
-實測流程：`chrome://extensions` 重新載入 → 開一場 Meet 實錄一小段 →
+實測流程：`chrome://extensions` 重新載入 → 開一場會議（或任何有聲音的分頁）實錄一小段 →
 確認逐字稿、時間戳、警告訊息符合預期。查問題先看 popup「⚙️ 設定 → 🐞 下載除錯記錄」。
 
 測試 Gemini 相關改動時注意免費額度限流（約 10 RPM，程式內已有 7 秒節流）。

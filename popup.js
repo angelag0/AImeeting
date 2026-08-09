@@ -20,6 +20,7 @@ const el = {
   micTestBtn: document.getElementById('micTestBtn'),
   levelBar: document.getElementById('levelBar'),
   saveRecording: document.getElementById('saveRecording'),
+  recordOnly: document.getElementById('recordOnly'),
   saveBtn: document.getElementById('saveBtn'),
   saveFeedback: document.getElementById('saveFeedback'),
   settingsToggle: document.getElementById('settingsToggle'),
@@ -29,7 +30,12 @@ const el = {
   statusDot: document.getElementById('statusDot'),
   statusText: document.getElementById('statusText'),
   timer: document.getElementById('timer'),
+  sourceRow: document.getElementById('sourceRow'),
+  sourceLabel: document.getElementById('sourceLabel'),
+  sourceName: document.getElementById('sourceName'),
+  recordOnlyBadge: document.getElementById('recordOnlyBadge'),
   startBtn: document.getElementById('startBtn'),
+  pauseBtn: document.getElementById('pauseBtn'),
   stopBtn: document.getElementById('stopBtn'),
   importBtn: document.getElementById('importBtn'),
   recWarning: document.getElementById('recWarning'),
@@ -77,6 +83,9 @@ const el = {
 
 let timerInterval = null;
 let recordingStartTime = null;
+let recordingPaused = false;      // 目前是暫停中（status 仍是 recording）
+let recordingPausedAt = null;     // 這次暫停的開始時間（計時器停在這一刻）
+let recordingPausedMs = 0;        // 本場累計暫停毫秒
 let micTest = null;               // { stream, ctx, raf }
 let viewingText = '';             // 目前顯示中的逐字稿（複製/下載用）
 let viewingDate = new Date();
@@ -101,11 +110,15 @@ async function refreshState() {
 // ============================================================
 
 document.addEventListener('DOMContentLoaded', async () => {
-  const settings = await chrome.storage.local.get(['apiKey', 'modelName', 'micDeviceId', 'saveRecording']);
+  const settings = await chrome.storage.local.get(
+    ['apiKey', 'modelName', 'micDeviceId', 'saveRecording', 'recordOnly']
+  );
   if (settings.apiKey) el.apiKey.value = settings.apiKey;
   setModelValue(settings.modelName);
   el.saveRecording.checked = !!settings.saveRecording;
+  el.recordOnly.checked = !!settings.recordOnly;
 
+  await readCurrentTab();
   await refreshMicList(settings.micDeviceId || '');
   await refreshMicPermission();
   await renderHistory();
@@ -139,8 +152,16 @@ function bindEvents() {
       apiKey: el.apiKey.value.trim(),
       modelName: el.modelName.value || DEFAULT_MODEL,
       micDeviceId: el.micSelect.value || '',
-      saveRecording: el.saveRecording.checked
+      saveRecording: el.saveRecording.checked,
+      recordOnly: el.recordOnly.checked
     });
+    showFeedback(el.saveFeedback);
+  });
+
+  // 同上：這個選項也是「開始錄音前」就決定的，忘了按儲存的代價是整場白錄
+  el.recordOnly.addEventListener('change', async () => {
+    await chrome.storage.local.set({ recordOnly: el.recordOnly.checked });
+    renderRecordOnlyBadge(el.recordOnly.checked);
     showFeedback(el.saveFeedback);
   });
 
@@ -155,6 +176,7 @@ function bindEvents() {
   el.micTestBtn.addEventListener('click', toggleMicTest);
   el.importBtn.addEventListener('click', openImportPage);
   el.startBtn.addEventListener('click', handleStart);
+  el.pauseBtn.addEventListener('click', handlePauseToggle);
   el.stopBtn.addEventListener('click', handleStop);
   el.copyBtn.addEventListener('click', handleCopy);
   el.downloadTxtBtn.addEventListener('click', handleDownloadTxt);
@@ -187,6 +209,48 @@ function setModelValue(value) {
     el.modelName.appendChild(opt);
   }
   el.modelName.value = v;
+}
+
+// ============================================================
+// 錄哪個分頁
+// ============================================================
+// 開放錄任何分頁之後，「錄錯分頁」變成最容易犯的錯（停在筆記分頁按下去，
+// 整場只錄到自己）。所以按下去之前就把分頁名字寫在按鈕上方，
+// 錄音中顯示的則是「當初真的被錄的那個分頁」（存在狀態裡）。
+// ============================================================
+
+let currentTabTitle = '';
+
+async function readCurrentTab() {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    currentTabTitle = (tab && (tab.title || tab.url)) || '';
+  } catch (e) {
+    currentTabTitle = '';
+  }
+}
+
+function renderSource(state) {
+  // 處理中沒有「分頁」的概念（音訊已經在記憶體裡了），收起來免得誤導
+  if (state.status === 'processing') {
+    el.sourceRow.classList.add('hidden');
+    return;
+  }
+  el.sourceRow.classList.remove('hidden');
+
+  if (state.status === 'recording') {
+    el.sourceLabel.textContent = state.paused ? '暫停中，來源' : '正在錄';
+    el.sourceName.textContent = state.source || '（不明的分頁）';
+    renderRecordOnlyBadge(state.recordOnly);
+  } else {
+    el.sourceLabel.textContent = '即將錄製';
+    el.sourceName.textContent = currentTabTitle || '（找不到分頁）';
+    renderRecordOnlyBadge(el.recordOnly.checked);
+  }
+}
+
+function renderRecordOnlyBadge(on) {
+  el.recordOnlyBadge.classList.toggle('hidden', !on);
 }
 
 /** 匯入音檔要開檔案選擇視窗，popup 一失焦就關了——跟麥克風授權一樣走獨立分頁 */
@@ -415,6 +479,30 @@ async function handleStart() {
   }
 }
 
+/** 暫停／繼續錄音（同一顆按鈕，依目前狀態決定送哪個指令） */
+async function handlePauseToggle() {
+  if (el.pauseBtn.disabled) return;
+  el.pauseBtn.disabled = true;
+  const wantPause = !recordingPaused;
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      target: 'background',
+      action: wantPause ? 'pauseRecording' : 'resumeRecording'
+    });
+    // 先照 background 回來的狀態重畫（按鈕的可按與否由 updateUI 決定），
+    // 失敗時再補上原因
+    if (response && response.state) updateUI(response.state);
+    else await refreshState();
+    if (response && !response.success) {
+      showLocalError(response.error || (wantPause ? '暫停失敗。' : '繼續錄音失敗。'));
+    }
+  } catch (err) {
+    await refreshState();
+    showLocalError('與背景程式通訊失敗：' + err.message);
+  }
+}
+
 async function handleStop() {
   el.stopBtn.disabled = true;
   try {
@@ -570,7 +658,7 @@ function handleDownloadTxt() {
   const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
   chrome.downloads.download({
     url: 'data:text/plain;charset=utf-8,' + encodeURIComponent('﻿' + viewingText),
-    filename: `Meet逐字稿_${stamp}.txt`
+    filename: `逐字稿_${stamp}.txt`
   });
 }
 
@@ -620,8 +708,16 @@ function updateUI(state) {
 
   audioKept = !!state.audioKept;
   keptDurationSec = state.durationSec || 0;
+  recordingPaused = state.status === 'recording' && !!state.paused;
 
   if (timerInterval) { clearInterval(timerInterval); timerInterval = null; }
+
+  // 暫停按鈕與計時器樣式先歸零，只有 recording 分支會再打開
+  el.pauseBtn.disabled = true;
+  el.pauseBtn.textContent = '⏸ 暫停';
+  el.pauseBtn.classList.remove('resume');
+  el.timer.classList.remove('paused');
+  renderSource(state);
 
   el.processingSection.classList.add('hidden');
   el.errorSection.classList.add('hidden');
@@ -642,13 +738,27 @@ function updateUI(state) {
       break;
 
     case 'recording':
-      el.statusDot.className = 'status-dot recording';
-      el.statusText.textContent = '錄音中…（關掉這個小視窗也會繼續錄）';
       el.startBtn.disabled = true;
       el.stopBtn.disabled = false;
+      el.pauseBtn.disabled = false;
       recordingStartTime = state.startTime;
-      updateTimerDisplay();
-      timerInterval = setInterval(updateTimerDisplay, 1000);
+      recordingPausedMs = state.pausedMs || 0;
+      recordingPausedAt = recordingPaused ? state.pausedAt : null;
+
+      if (recordingPaused) {
+        el.statusDot.className = 'status-dot paused';
+        el.statusText.textContent = '已暫停（這段不會錄進去，按「繼續」接回來）';
+        el.pauseBtn.textContent = '▶ 繼續';
+        el.pauseBtn.classList.add('resume');
+        el.timer.classList.add('paused');
+        updateTimerDisplay();   // 時間停住，不需要每秒重畫
+      } else {
+        el.statusDot.className = 'status-dot recording';
+        el.statusText.textContent = '錄音中…（關掉這個小視窗也會繼續錄）';
+        updateTimerDisplay();
+        timerInterval = setInterval(updateTimerDisplay, 1000);
+      }
+
       if (state.warning) {
         el.recWarning.classList.remove('hidden');
         el.recWarningText.textContent = state.warning;
@@ -667,11 +777,13 @@ function updateUI(state) {
 
     case 'done':
       el.statusDot.className = 'status-dot done';
-      el.statusText.textContent = '完成 ✓';
+      el.statusText.textContent = state.recordOnly ? '錄音完成 ✓' : '完成 ✓';
       el.timer.textContent = '00:00:00';
       el.startBtn.disabled = false;
       el.stopBtn.disabled = true;
       showTranscript(state.transcript || '', state.warnings || [], new Date(), false);
+      // 只錄音模式沿用同一個區塊（連「重新轉譯」都能直接用來補做），只換標題
+      if (state.recordOnly) el.transcriptTitle.textContent = '🎵 錄音完成（沒有做逐字稿）';
       break;
 
     case 'error':
@@ -753,9 +865,11 @@ function showLocalError(message, opts = {}) {
 // 計時器與輔助
 // ============================================================
 
+/** 計時器顯示的是「實際錄進去的長度」：暫停期間停住，繼續後接著跑 */
 function updateTimerDisplay() {
   if (!recordingStartTime) return;
-  const elapsed = Math.floor((Date.now() - recordingStartTime) / 1000);
+  const until = recordingPausedAt || Date.now();
+  const elapsed = Math.max(0, Math.floor((until - recordingStartTime - recordingPausedMs) / 1000));
   const h = String(Math.floor(elapsed / 3600)).padStart(2, '0');
   const m = String(Math.floor((elapsed % 3600) / 60)).padStart(2, '0');
   const s = String(elapsed % 60).padStart(2, '0');

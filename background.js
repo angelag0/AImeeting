@@ -6,7 +6,7 @@
 // 1. 狀態機：唯一寫入者。所有寫入都經過同一條序列化佇列（mutateState），
 //    避免並發訊息互相蓋寫；每次變更完整落地 chrome.storage.session，
 //    SW 被回收再喚醒也能還原（包含「錄音中」）。
-// 2. tabCapture 的 streamId 取得與 Meet 分頁檢查
+// 2. tabCapture 的 streamId 取得與分頁可錄性檢查
 // 3. offscreen document 生命週期
 // 4. 工具列 badge、防睡眠（power）、檔案下載（downloads）
 // 5. 逐字稿歷史（storage.local，保留最近 10 場）
@@ -19,6 +19,13 @@ importScripts('lib/logger.js');
 const DEFAULT_STATE = {
   status: 'idle',        // idle | recording | processing | done | error
   startTime: null,       // 錄音開始時間（popup 計時器用）
+  // 暫停不另立狀態：status 仍是 recording，既有的「錄音中」判斷
+  //（防重複開始、防睡眠、看門狗）全部自動沿用
+  paused: false,         // 錄音暫停中
+  pausedAt: null,        // 這次暫停的開始時間（計時器凍結用）
+  pausedMs: 0,           // 本場累計暫停毫秒（計時器要扣掉它才是實際錄音長度）
+  source: null,          // 正在錄的分頁標題（錄錯分頁是最常見的意外，UI 要一直看得到）
+  recordOnly: false,     // 這場是「只錄音」模式（不送 Gemini 做逐字稿）
   detail: null,          // 處理中的進度說明
   warning: null,         // 錄音中的即時警告（麥克風無聲等）
   transcript: null,      // 完成時的逐字稿
@@ -141,8 +148,13 @@ function applyBadge(state) {
   let text = '';
   let color = '#64748b';
   if (state.status === 'recording') {
-    text = state.warning ? 'REC!' : 'REC';
-    color = state.warning ? '#f59e0b' : '#dc2626';
+    if (state.paused) {
+      text = 'II';          // 暫停符號：一眼看出「沒在錄」，不必打開小視窗
+      color = '#64748b';
+    } else {
+      text = state.warning ? 'REC!' : 'REC';
+      color = state.warning ? '#f59e0b' : '#dc2626';
+    }
   } else if (state.status === 'processing') {
     text = '…';
     color = '#3b82f6';
@@ -212,6 +224,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     case 'startRecording':
       respond(handleStart());
       return true;
+    case 'pauseRecording':
+      respond(handlePauseResume(true));
+      return true;
+    case 'resumeRecording':
+      respond(handlePauseResume(false));
+      return true;
     case 'stopRecording':
       respond(handleStop());
       return true;
@@ -248,7 +266,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // 只在錄音/處理中接受進度；晚到的進度不可以把 done/error 蓋掉
       mutateState(s =>
         (s.status === 'recording' || s.status === 'processing')
-          ? { status: 'processing', detail: message.detail, startTime: null }
+          ? { status: 'processing', detail: message.detail, startTime: null, paused: false, pausedAt: null }
           : null
       );
       return false;
@@ -264,7 +282,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     case 'auto-stopped':
       mutateState(s => s.status === 'recording'
-        ? { status: 'processing', detail: 'Meet 分頁已關閉，自動整理錄音中…', startTime: null }
+        ? {
+            status: 'processing',
+            detail: '會議分頁已關閉，自動整理錄音中…',
+            startTime: null,
+            paused: false,
+            pausedAt: null
+          }
         : null
       );
       return false;
@@ -291,6 +315,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 // 指令處理
 // ------------------------------------------------------------
 
+// 瀏覽器自己的頁面錄不到（系統限制，不是本工具的規定）
+const UNCAPTURABLE_PREFIXES = [
+  'chrome://', 'chrome-extension://', 'edge://', 'about:', 'devtools://', 'view-source:',
+  'https://chromewebstore.google.com/', 'https://chrome.google.com/webstore'
+];
+
+function isCapturableUrl(url) {
+  return !UNCAPTURABLE_PREFIXES.some(p => url.startsWith(p));
+}
+
+/** 分頁在 UI 上的名字：標題優先，太長會截斷（狀態要塞進 storage.session） */
+function tabLabel(tab) {
+  const raw = (tab.title || '').trim() || (tab.url || '').replace(/^https?:\/\//, '').split('/')[0];
+  return raw.length > 60 ? raw.slice(0, 59) + '…' : raw;
+}
+
 let startInProgress = false; // 防止快速雙擊「開始」產生兩個並發啟動
 
 async function handleStart() {
@@ -315,19 +355,37 @@ async function handleStart() {
       };
     }
 
-    // 檢查目前分頁是不是 Google Meet
+    // 錄哪個分頁由使用者自己決定：tabCapture 抓的是「這個分頁發出的聲音」，
+    // 跟網站是誰無關（Meet、Teams 網頁版、YouTube 都一樣）。這裡只擋
+    // 「技術上真的錄不到」的瀏覽器內建頁面，錯分頁的防呆交給 UI 顯示分頁名稱。
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tab || !tab.url || !tab.url.startsWith('https://meet.google.com/')) {
-      return { success: false, error: '請先切換到 Google Meet 的會議分頁，再按「開始錄製」。', state };
+    if (!tab || !tab.url) {
+      return { success: false, error: '找不到目前的分頁，請切換到要錄的分頁再按「開始錄製」。', state };
+    }
+    if (!isCapturableUrl(tab.url)) {
+      return {
+        success: false,
+        error: '這個分頁沒辦法錄音（瀏覽器自己的頁面，例如設定、擴充功能管理、線上應用程式商店）。'
+          + '請切換到會議或影片的分頁再按「開始錄製」。',
+        state
+      };
     }
 
     // 讀取設定
-    const settings = await chrome.storage.local.get(['apiKey', 'modelName', 'micDeviceId']);
-    if (!settings.apiKey) {
-      return { success: false, error: '請先在「設定」中輸入 Gemini API Key。', state };
+    const settings = await chrome.storage.local.get(['apiKey', 'modelName', 'micDeviceId', 'recordOnly']);
+    const recordOnly = !!settings.recordOnly;
+    if (!recordOnly && !settings.apiKey) {
+      return {
+        success: false,
+        error: '請先在「設定」中輸入 Gemini API Key（或勾選「只錄音，不做逐字稿」）。',
+        state
+      };
     }
     const model = settings.modelName || DEFAULT_MODEL;
-    LogLib.info(`開始錄音指令：模型 ${model}，Chrome ${(navigator.userAgent.match(/Chrome\/[\d.]+/) || ['?'])[0]}`);
+    LogLib.info(
+      `開始錄音指令：${recordOnly ? '只錄音模式' : `模型 ${model}`}，`
+      + `Chrome ${(navigator.userAgent.match(/Chrome\/[\d.]+/) || ['?'])[0]}`
+    );
 
     // 舊的 offscreen（上一場已結束）先關掉，確保乾淨開場
     if (await offscreenExists()) await closeOffscreen();
@@ -342,14 +400,14 @@ async function handleStart() {
         type: 'start',
         streamId,
         micDeviceId: settings.micDeviceId || null,
-        settings: { apiKey: settings.apiKey, model }
+        settings: { apiKey: settings.apiKey, model, recordOnly }
       });
     } catch (e) {
       result = { success: false, error: '無法聯繫錄音程序：' + e.message };
     }
 
     if (!result || !result.success) {
-      await closeOffscreen(); // 確保 Meet 分頁不會卡在靜音、資源全釋放
+      await closeOffscreen(); // 確保被錄的分頁不會卡在靜音、資源全釋放
       return { success: false, error: (result && result.error) || '啟動錄音失敗。', state };
     }
 
@@ -359,7 +417,9 @@ async function handleStart() {
     const newState = await writeState({
       ...DEFAULT_STATE,
       status: 'recording',
-      startTime: Date.now()
+      startTime: Date.now(),
+      source: tabLabel(tab),
+      recordOnly
     });
     return { success: true, state: newState };
 
@@ -370,6 +430,49 @@ async function handleStart() {
   } finally {
     startInProgress = false;
   }
+}
+
+/**
+ * 暫停／繼續錄音。真正的動作在 offscreen（那裡才有錄音器），
+ * 這裡只負責「先確認 offscreen 做到了、再改狀態」——反過來的話，
+ * offscreen 拒絕時 UI 會顯示暫停、實際卻還在錄。
+ */
+async function handlePauseResume(wantPause) {
+  const state = await reconcileState();
+  if (state.status !== 'recording') {
+    return { success: false, error: '目前沒有進行中的錄音。', state };
+  }
+  if (!!state.paused === wantPause) {
+    return { success: true, state };   // 已經是目標狀態（連按兩下）
+  }
+
+  let result = null;
+  try {
+    result = await chrome.runtime.sendMessage({
+      target: 'offscreen',
+      type: wantPause ? 'pause' : 'resume'
+    });
+  } catch (e) { /* result 保持 null */ }
+
+  if (!result || !result.success) {
+    return {
+      success: false,
+      error: (result && result.error) || (wantPause ? '暫停失敗，錄音仍在繼續。' : '繼續錄音失敗。'),
+      state
+    };
+  }
+
+  LogLib.info(wantPause ? '錄音暫停' : '錄音繼續');
+  const s = await mutateState(cur => {
+    if (cur.status !== 'recording') return null;
+    if (wantPause) return { paused: true, pausedAt: Date.now() };
+    return {
+      paused: false,
+      pausedAt: null,
+      pausedMs: (cur.pausedMs || 0) + (cur.pausedAt ? Date.now() - cur.pausedAt : 0)
+    };
+  });
+  return { success: true, state: s };
 }
 
 async function handleStop() {
@@ -405,7 +508,7 @@ async function handleStop() {
   }
 
   const s = await mutateState(cur => cur.status === 'recording'
-    ? { status: 'processing', detail: '正在停止錄音並整理音訊…', startTime: null }
+    ? { status: 'processing', detail: '正在停止錄音並整理音訊…', startTime: null, paused: false, pausedAt: null }
     : null
   );
   return { success: true, state: s };
@@ -554,7 +657,8 @@ async function handleRetranscribe() {
     transcript: null,
     warnings: [],
     error: null,
-    canRetry: false
+    canRetry: false,
+    recordOnly: false   // 「只錄音」錄下來的，事後補做逐字稿就不再是只錄音了
   });
   return { success: true, state: s };
 }
@@ -654,11 +758,13 @@ async function handleDownloadRecording() {
  * 失敗一律降級成警告——逐字稿已經拿到了，不能因為存檔失敗把整場變成錯誤狀態。
  * autoSaveDone 去重：完成訊息可能因 ack 沒送達而被 offscreen 重送，
  * 重送時不可以再下載一份。
+ * @param {boolean} force 「只錄音」模式用：那場的產出就是錄音檔本身，
+ *   不管有沒有勾選項都要存，不然使用者等於什麼都沒拿到。
  */
-async function maybeAutoSaveRecording(warnings) {
+async function maybeAutoSaveRecording(warnings, force) {
   try {
     const opt = await chrome.storage.local.get(['saveRecording']);
-    if (!opt.saveRecording) return;
+    if (!opt.saveRecording && !force) return;
 
     const flag = await chrome.storage.session.get(['autoSaveDone']);
     if (flag.autoSaveDone) return;
@@ -668,12 +774,13 @@ async function maybeAutoSaveRecording(warnings) {
       await chrome.storage.session.set({ autoSaveDone: true });
       LogLib.info(`自動保存錄音檔：${result.count} 個檔案開始下載`);
     } else {
+      // 訊息不能寫「逐字稿不受影響」：只錄音模式下，錄音檔就是全部的產出
       LogLib.warn('自動保存錄音檔失敗：' + result.error);
-      warnings.push(`錄音檔自動保存失敗（${result.error}），逐字稿不受影響。`);
+      warnings.push(`錄音檔自動保存失敗（${result.error}），請按下面的「⬇ 下載錄音檔」再存一次。`);
     }
   } catch (e) {
     LogLib.warn('自動保存錄音檔發生例外：' + e.message);
-    warnings.push('錄音檔自動保存失敗，逐字稿不受影響。');
+    warnings.push('錄音檔自動保存失敗，請按下面的「⬇ 下載錄音檔」再存一次。');
   }
 }
 
@@ -727,12 +834,12 @@ chrome.downloads.onChanged.addListener((delta) => {
 // 管線完成／失敗
 // ------------------------------------------------------------
 
-async function onPipelineDone({ transcript, warnings, durationSec }) {
+async function onPipelineDone({ transcript, warnings, durationSec, recordOnly }) {
   const finalWarnings = [...(warnings || [])];
 
   // 自動保存錄音檔一定要在 ack 送出「之前」做完：offscreen 收到 ack 就釋放音訊。
   // （blob URL 一旦建立就自己活著，之後 offscreen 丟掉 Blob 變數也不影響下載）
-  await maybeAutoSaveRecording(finalWarnings);
+  await maybeAutoSaveRecording(finalWarnings, !!recordOnly);
 
   // 寫入歷史（storage.local：關瀏覽器也不會消失）
   try {

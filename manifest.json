@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Meet 逐字稿助手 V5",
-  "version": "5.1.0",
-  "description": "Google Meet 雙軌分離錄音 + Gemini AI 中文逐字稿（分段防當、失敗可重試可下載、可匯入音檔補做、可選麥克風）",
+  "name": "雙軌錄音逐字稿助手 V5",
+  "version": "5.3.0",
+  "description": "把「分頁的聲音」和「你的麥克風」分兩軌錄下來（Google Meet／Teams 網頁版／任何會發出聲音的分頁），可暫停續錄，再用 Gemini AI 做成中文逐字稿；也可以只錄音不轉稿。",
   "permissions": [
     "activeTab",
     "tabCapture",
@@ -19,7 +19,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Meet 逐字稿助手 V5",
+    "default_title": "雙軌錄音逐字稿助手 V5",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

@@ -2,7 +2,7 @@
 <html lang="zh-TW">
 <head>
   <meta charset="UTF-8">
-  <title>Meet 逐字稿助手 V5</title>
+  <title>雙軌錄音逐字稿助手 V5</title>
   <style>
     /* ============================================================
        Design System — Premium Dark Mode（沿用 V3 設計語言）
@@ -123,7 +123,7 @@
       border: none; border-radius: 8px; padding: 9px 14px;
       font-size: 13px; font-weight: 600; font-family: inherit; cursor: pointer;
       display: flex; align-items: center; justify-content: center; gap: 6px;
-      transition: all 0.2s ease;
+      white-space: nowrap; transition: all 0.2s ease;
     }
     .btn:disabled { opacity: 0.35; cursor: not-allowed; }
     .btn-save { background: rgba(255,255,255,0.08); color: var(--text-secondary); border: 1px solid var(--border); }
@@ -132,6 +132,12 @@
     .btn-start:hover:not(:disabled) { box-shadow: 0 4px 20px var(--red-glow); transform: translateY(-1px); }
     .btn-stop { background: linear-gradient(135deg, var(--blue-dark), var(--blue)); color: white; flex: 1; }
     .btn-stop:hover:not(:disabled) { box-shadow: 0 4px 20px var(--blue-glow); transform: translateY(-1px); }
+    /* 固定寬度（文字也固定兩個字）：切換暫停／繼續時，旁邊兩顆按鈕不會跳動 */
+    .btn-pause { background: linear-gradient(135deg, #b45309, var(--amber)); color: white; flex: 0 0 auto; padding: 9px 12px; }
+    .btn-pause:hover:not(:disabled) { box-shadow: 0 4px 20px rgba(245,158,11,0.35); transform: translateY(-1px); }
+    /* 暫停中的「繼續錄製」：換成綠色，跟「按了會停」的橘色明顯區隔 */
+    .btn-pause.resume { background: linear-gradient(135deg, #047857, var(--green)); }
+    .btn-pause.resume:hover:not(:disabled) { box-shadow: 0 4px 20px rgba(16,185,129,0.35); }
     .btn-icon {
       background: rgba(255,255,255,0.06); border: 1px solid var(--border); border-radius: 6px;
       cursor: pointer; font-size: 12px; padding: 5px 10px; color: var(--text-secondary);
@@ -150,6 +156,8 @@
       flex-shrink: 0; transition: background 0.3s;
     }
     .status-dot.recording { background: var(--red); box-shadow: 0 0 8px var(--red-glow); animation: pulse 1.4s ease-in-out infinite; }
+    /* 暫停：不閃爍，靜止的燈號本身就是「沒在錄」的訊號 */
+    .status-dot.paused { background: var(--amber); }
     .status-dot.processing { background: var(--amber); animation: pulse 1s ease-in-out infinite; }
     .status-dot.done { background: var(--green); }
     .status-dot.error { background: var(--red); }
@@ -158,6 +166,22 @@
     .timer {
       font-size: 38px; font-weight: 700; text-align: center; padding: 10px 0 2px;
       font-family: 'Courier New', 'Consolas', monospace; letter-spacing: 3px; color: var(--text);
+      transition: color 0.3s;
+    }
+    .timer.paused { color: var(--amber); }
+
+    .source-row {
+      display: flex; align-items: center; gap: 6px; margin-top: 4px;
+      font-size: 11px; color: var(--text-muted); min-width: 0;
+    }
+    .source-row .source-name {
+      flex: 1; min-width: 0; color: var(--text-secondary); font-weight: 600;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .source-badge {
+      flex-shrink: 0; background: var(--amber-bg); color: var(--amber);
+      border: 1px solid rgba(245,158,11,0.3); border-radius: 4px;
+      padding: 1px 6px; font-weight: 700;
     }
 
     .banner {
@@ -235,8 +259,8 @@
     <!-- ===== Header ===== -->
     <header>
       <div class="logo">🎙️</div>
-      <h1>Meet 逐字稿助手 V5</h1>
-      <p class="subtitle">雙軌分離 · 分段防當 · 失敗可重試</p>
+      <h1>雙軌錄音逐字稿助手 V5</h1>
+      <p class="subtitle">雙軌分離 · 可暫停續錄 · 失敗可重試</p>
     </header>
 
     <!-- ===== Settings ===== -->
@@ -275,8 +299,19 @@
             <span>逐字稿完成後，也保存錄音檔</span>
           </label>
           <div class="hint">
-            兩軌各存一個 WAV 到你的「下載」資料夾（我的聲音／其他與會者）。
-            檔案不小：一小時的會議兩軌合計約 230MB，建議聽完就刪。
+            兩軌各存一個 WAV 到你的「下載」資料夾（我的聲音／分頁聲音）。
+            檔案不小：一小時的錄音兩軌合計約 230MB，建議聽完就刪。
+          </div>
+        </div>
+        <div class="input-group">
+          <label class="check-row" for="recordOnly">
+            <input type="checkbox" id="recordOnly">
+            <span>🎵 只錄音，不做逐字稿</span>
+          </label>
+          <div class="hint">
+            錄完直接把兩軌 WAV 存到「下載」資料夾，<strong>不送去 AI</strong>（不花額度、不用等）。
+            錄唱歌、錄影片配音這種不需要逐字稿的東西就勾它。
+            事後想要逐字稿的話，錄音還留著，按「🔄 重新轉譯」就能補做。
           </div>
         </div>
         <button class="btn btn-save" id="saveBtn">💾 儲存設定</button>
@@ -295,6 +330,12 @@
         <span class="status-text" id="statusText">待命中</span>
       </div>
       <div class="timer" id="timer">00:00:00</div>
+      <!-- 錄錯分頁是最常見的意外（尤其現在什麼分頁都能錄），錄之前就要看得到錄哪個 -->
+      <div class="source-row" id="sourceRow">
+        <span id="sourceLabel">即將錄製</span>
+        <span class="source-name" id="sourceName">—</span>
+        <span class="source-badge hidden" id="recordOnlyBadge">只錄音</span>
+      </div>
       <div class="banner hidden" id="recWarning"><span>⚠️</span><span id="recWarningText"></span></div>
       <div class="banner hidden" id="micPermBanner">
         <span>⚠️</span>
@@ -303,6 +344,7 @@
       </div>
       <div class="controls">
         <button class="btn btn-start" id="startBtn">🔴 開始錄製</button>
+        <button class="btn btn-pause" id="pauseBtn" disabled>⏸ 暫停</button>
         <button class="btn btn-stop" id="stopBtn" disabled>⏹ 結束錄製</button>
       </div>
       <div class="import-row">

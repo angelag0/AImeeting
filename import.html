@@ -2,7 +2,7 @@
 <html lang="zh-TW">
 <head>
   <meta charset="UTF-8">
-  <title>匯入音檔轉逐字稿 — Meet 逐字稿助手</title>
+  <title>匯入音檔轉逐字稿 — 雙軌錄音逐字稿助手</title>
   <style>
     /* 設計語言沿用 popup.html；這裡是分頁，寬度放寬到 640px */
     * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -155,14 +155,14 @@
 
       <div class="file-row">
         <label for="fileMe">🎤 你的聲音</label>
-        <div class="desc">檔名通常是 <strong>Meet錄音_我的聲音_日期.wav</strong></div>
+        <div class="desc">檔名通常是 <strong>錄音_我的聲音_日期.wav</strong>（舊版是 Meet錄音_…）</div>
         <input type="file" id="fileMe" accept="audio/*,.wav,.mp3,.m4a,.webm">
         <div class="file-info" id="infoMe"></div>
       </div>
 
       <div class="file-row">
-        <label for="fileOthers">🔊 其他與會者</label>
-        <div class="desc">檔名通常是 <strong>Meet錄音_其他與會者_日期.wav</strong></div>
+        <label for="fileOthers">🔊 分頁的聲音（其他與會者）</label>
+        <div class="desc">檔名通常是 <strong>錄音_分頁聲音_日期.wav</strong>（舊版是 Meet錄音_其他與會者_…）</div>
         <input type="file" id="fileOthers" accept="audio/*,.wav,.mp3,.m4a,.webm">
         <div class="file-info" id="infoOthers"></div>
       </div>

@@ -301,6 +301,6 @@ function handleDownloadTxt() {
   const stamp = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}_${p2(d.getHours())}${p2(d.getMinutes())}`;
   chrome.downloads.download({
     url: 'data:text/plain;charset=utf-8,' + encodeURIComponent('﻿' + transcriptText),
-    filename: `Meet逐字稿_${stamp}.txt`
+    filename: `逐字稿_${stamp}.txt`
   });
 }

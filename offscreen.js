@@ -29,6 +29,7 @@ let units = [];                          // 轉錄單位（軌 × 分組）
 let pipelineRunning = false;
 let stopRequested = false;
 let recordingDurationSec = 0;
+let pauseCount = 0;                      // 本場暫停過幾次（完成時提醒使用者）
 let downloadUrls = [];                   // 已建立的 blob URL，下載完成後 revoke
 let retryNote = null;                    // 重新轉譯的提醒（獨立於 recordingWarnings，重轉多次不會疊加）
 
@@ -71,6 +72,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       sendResponse({ success: true });
       stopAndProcess('manual');
+      return false;
+
+    case 'pause':
+      if (!recorder || !recorder.active || stopRequested) {
+        sendResponse({ success: false, error: '目前沒有進行中的錄音。' });
+      } else if (!recorder.pause()) {
+        sendResponse({ success: false, error: '錄音已經是暫停狀態。' });
+      } else {
+        pauseCount++;
+        LogLib.info(`錄音暫停（第 ${pauseCount} 次，已錄 ${fmtSec(recorder.clockMs() / 1000)}）`);
+        sendResponse({ success: true });
+      }
+      return false;
+
+    case 'resume':
+      if (!recorder || !recorder.active || stopRequested) {
+        sendResponse({ success: false, error: '目前沒有進行中的錄音。' });
+      } else if (!recorder.resume()) {
+        sendResponse({ success: false, error: '錄音目前不是暫停狀態。' });
+      } else {
+        LogLib.info(`錄音繼續（本場累計暫停 ${fmtSec(recorder.totalPausedMs() / 1000)}）`);
+        sendResponse({ success: true });
+      }
       return false;
 
     case 'retry':
@@ -284,7 +308,7 @@ function onRecorderEvent(type, payload) {
       break;
 
     case 'tab-ended':
-      recordingWarnings.push('Meet 分頁被關閉，已自動結束錄音。');
+      recordingWarnings.push('被錄的分頁被關閉了，已自動結束錄音。');
       sendToBackground({ type: 'auto-stopped' });
       stopAndProcess('tab-ended');
       break;
@@ -321,12 +345,27 @@ async function stopAndProcess(reason) {
       return;
     }
 
+    // 暫停過就要講清楚：逐字稿比會議實際時間短是正常的，不是漏錄
+    if (pauseCount > 0) {
+      recordingWarnings.push(
+        `本場錄音中途暫停過 ${pauseCount} 次（合計約 ${fmtSec(recorder.totalPausedMs() / 1000)}）。`
+        + '暫停期間沒有錄音，逐字稿的時間戳也不包含這些時間。'
+      );
+    }
+
     // 靜音體檢（對付「錄到壞掉的麥克風」）
     if (meSamples === 0 || trackPeak('me') < TRACK_SILENT_PEAK) {
       recordingWarnings.push('「我」的音軌整場幾乎無聲——你的發言可能沒有被錄到，請檢查 Windows 預設麥克風或本工具「設定 → 麥克風」。');
     }
     if (otSamples === 0 || trackPeak('others') < TRACK_SILENT_PEAK) {
-      recordingWarnings.push('「其他與會者」的音軌整場幾乎無聲——請確認開始錄音時停留在正確的 Meet 分頁。');
+      recordingWarnings.push('「分頁的聲音」這軌整場幾乎無聲——請確認開始錄音時停留在正確的分頁。');
+    }
+
+    // 只錄音模式：到此為止，不碰 Gemini。錄音檔由 background 強制下載，
+    // 音訊照樣留著——使用者事後想補逐字稿，按「重新轉譯」就有
+    if (settings && settings.recordOnly) {
+      await finishRecordOnly();
+      return;
     }
 
     buildUnits();
@@ -660,24 +699,11 @@ async function finishSuccess() {
     warnings.push(`有 ${merged.fallbackCount} 段逐字稿無法解析時間戳，已以原文照錄附在結尾。`);
   }
 
-  // 完成訊息必須「收到 background 的確認」才算送達——
-  // 音訊在確認之前不釋放，訊息遺失時可用「重試」重新送出結果
-  const payload = {
-    target: 'background',
-    type: 'pipeline-done',
+  const acked = await sendDone({
     transcript: merged.text || '（沒有辨識到任何發言）',
     warnings,
     durationSec: recordingDurationSec
-  };
-
-  let acked = false;
-  for (let i = 0; i < 5 && !acked; i++) {
-    try {
-      const res = await chrome.runtime.sendMessage(payload);
-      acked = !!(res && res.ok);
-    } catch (e) { /* SW 可能正在喚醒，稍後重送 */ }
-    if (!acked) await new Promise(r => setTimeout(r, 2000));
-  }
+  });
 
   LogLib.info(`逐字稿完成：${(merged.text || '').length} 字，送達確認 ${acked ? '成功' : '失敗（資料保留，可重試）'}`);
   LogLib.flush(); // 本文件即將被 background 關閉，立刻送出最後一批 log
@@ -687,6 +713,43 @@ async function finishSuccess() {
   // 沒送達時同樣保留：使用者按「重試」時 runPipeline 會發現全部單位已完成、直接重送結果。
 }
 
+/**
+ * 只錄音模式的收尾：不做逐字稿，但走「完全同一條」完成路徑
+ * （ack 確認、歷史紀錄、音訊保留、錄音檔下載都沿用），
+ * 逐字稿欄位放一段說明文字，UI 因此一行都不用改。
+ */
+async function finishRecordOnly() {
+  const warnings = [
+    '本場是「只錄音」模式，沒有送去做逐字稿。錄音檔已經開始下載。',
+    ...recordingWarnings
+  ];
+
+  const acked = await sendDone({
+    transcript: '（這場是「只錄音」模式，沒有做逐字稿。錄音檔已經存到你的「下載」資料夾，'
+      + '兩軌分開：一軌是你的麥克風，一軌是分頁的聲音。'
+      + '如果後來又想要逐字稿，按下面的「🔄 重新轉譯」就可以補做。）',
+    warnings,
+    durationSec: recordingDurationSec,
+    recordOnly: true
+  });
+
+  LogLib.info(`只錄音完成：${fmtSec(recordingDurationSec)}，送達確認 ${acked ? '成功' : '失敗（資料保留，可重試）'}`);
+  LogLib.flush();
+}
+
+/** 完成訊息必須「收到 background 的確認」才算送達——音訊在確認之前不釋放 */
+async function sendDone(fields) {
+  const payload = { target: 'background', type: 'pipeline-done', ...fields };
+  for (let i = 0; i < 5; i++) {
+    try {
+      const res = await chrome.runtime.sendMessage(payload);
+      if (res && res.ok) return true;
+    } catch (e) { /* SW 可能正在喚醒，稍後重送 */ }
+    await new Promise(r => setTimeout(r, 2000));
+  }
+  return false;
+}
+
 /** 釋放保留的音訊與相關資源（清除錄音、開新的一場都走這裡） */
 function releaseAudio() {
   segments = { me: [], others: [] };
@@ -694,6 +757,7 @@ function releaseAudio() {
   recordingWarnings = [];
   retryNote = null;
   recordingDurationSec = 0;
+  pauseCount = 0;
   for (const url of downloadUrls) {
     try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
   }
@@ -745,7 +809,7 @@ function prepareDownload() {
     downloadUrls.push(url);
     files.push({
       url,
-      filename: `Meet錄音_${track === 'me' ? '我的聲音' : '其他與會者'}_${stamp}.wav`
+      filename: `錄音_${track === 'me' ? '我的聲音' : '分頁聲音'}_${stamp}.wav`
     });
   }
   LogLib.info(`準備錄音檔下載：${files.length} 個 WAV`);
