@@ -17,7 +17,8 @@ Meet、Teams 網頁版、YouTube 都一樣。只擋 `chrome://` 之類真的錄�
 | `offscreen.js` | 總指揮：錄音、轉檔、VAD 剪靜音、上傳、轉錄、合併全在這裡（offscreen document 不受 SW 30 秒閒置回收影響） |
 | `lib/recorder.js` | 雙軌分段錄音引擎（10 分鐘一段、斷線補靜音、麥克風監測、暫停／繼續） |
 | `lib/audio.js` | webm→PCM/WAV 轉檔、VAD 靜音偵測（純函式可 Node 測） |
-| `lib/gemini.js` | Gemini Files API 上傳 + generateContent、429/503/5xx 重試矩陣、提示詞 |
+| `lib/gemini.js` | Gemini Files API 上傳 + generateContent、錯誤分流、依模型的 RPM 節流、提示詞 |
+| `lib/quota.js` | 額度帳本與模型輪替：models.list 動態清單、RPM/RPD 自算、撞牆換模型、冷卻記憶（純函式可 Node 測） |
 | `lib/merge.js` | 逐字稿解析、時間戳還原（cutMap）、雙軌合併（純函式可 Node 測） |
 | `lib/logger.js` | 跨情境除錯記錄（storage.local 環形緩衝，popup 一鍵匯出） |
 | `popup.html` / `popup.js` | 使用者介面（設定、錄音控制、逐字稿、歷史） |
@@ -51,18 +52,26 @@ offscreen「收完檔案」才回覆——回覆等於放行匯入分頁關閉�
 ## 驗證（改動後必跑）
 
 ```bash
-node tests/pure-functions.test.js                         # 純函式測試
+node tests/pure-functions.test.js                         # 音訊/合併純函式測試
+node tests/quota.test.js                                  # 額度帳本與模型輪替測試
 for f in *.js lib/*.js tests/*.js; do node --check "$f"; done   # 語法檢查
 ```
 
 實測流程：`chrome://extensions` 重新載入 → 開一場會議（或任何有聲音的分頁）實錄一小段 →
 確認逐字稿、時間戳、警告訊息符合預期。查問題先看 popup「⚙️ 設定 → 🐞 下載除錯記錄」。
 
-測試 Gemini 相關改動時注意免費額度限流（約 10 RPM，程式內已有 7 秒節流）。
+測試 Gemini 相關改動時注意免費額度：**Flash 系列只有 5 RPM、Flash Lite 15 RPM**
+（2026-08-22 於 AI Studio 額度頁實測），每日上限 Google 不公開。節流依模型計算，
+不要再寫死秒數。**失敗的請求一樣消耗額度**，所以任何「自動重試」都要先想清楚代價——
+5.4.0 的事故就是重試把每天的配額燒光，詳見 CHANGELOG。
 
 ## 慣例
 
 - 溝通、註解、commit 訊息、文件一律繁體中文（台灣用語）；程式識別字維持英文。
 - 註解風格沿用現有檔案：檔頭「職責清單」區塊註解＋關鍵決策寫 why（不寫 what）。
-- 預設模型集中在 `DEFAULT_MODEL` 常數（`background.js` 與 `popup.js` 各一份，改動要同步）。
+- 預設模型集中在 `DEFAULT_MODEL` 常數（`background.js` 與 `popup.js` 各一份，改動要同步），
+  但它只是**第一順位**——實際用哪個由 `lib/quota.js` 的輪替決定。
+- **絕對不要用 `-latest` 之類的別名當模型名**：Google 會偷偷改它的指向，2026-08-13
+  就這樣把使用者推到免費額度只有 20 的新模型上（見 CHANGELOG 5.4.0）。要「自動跟上
+  最新版」請用 `QuotaLib.getModelList()` 動態取清單。
 - 錯誤訊息面向非技術使用者：白話、講清楚下一步該按什麼（參照 `lib/gemini.js` 的 `friendlyMessage`）。

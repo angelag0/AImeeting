@@ -69,9 +69,14 @@
     .chevron { font-size: 10px; transition: transform 0.25s ease; color: var(--text-muted); }
     .chevron.rotated { transform: rotate(-90deg); }
 
+    /* 收合動畫靠 max-height 過渡，所以展開值必須「大於實際內容高度」——
+       它同時是 overflow: hidden 的裁切線，設太小會把區塊底部整段吃掉。
+       5.4.0 加了額度面板後撐破原本的 620px，「下載除錯記錄」被裁掉看不見。
+       這裡放到 1600px 留足餘裕：值大於內容時只影響動畫速度，不影響版面。
+       ⚠ 之後再往設定區加東西，記得回來確認這個數字還夠。 */
     .section-body {
       margin-top: 12px; display: flex; flex-direction: column; gap: 10px;
-      max-height: 620px; opacity: 1; overflow: hidden;
+      max-height: 1600px; opacity: 1; overflow: hidden;
       transition: max-height 0.3s ease, opacity 0.25s ease, margin-top 0.3s ease;
     }
     .section-body.collapsed { max-height: 0; opacity: 0; margin-top: 0; }
@@ -81,6 +86,25 @@
       font-size: 11px; color: var(--text-muted); font-weight: 600; letter-spacing: 0.3px;
     }
     .hint { font-size: 11px; color: var(--text-muted); line-height: 1.5; }
+
+    /* 自己捲動：模型清單是 Google 動態給的，之後變多也不會再撐破設定區 */
+    .quota-panel {
+      display: flex; flex-direction: column; gap: 4px;
+      max-height: 132px; overflow-y: auto;
+    }
+    .quota-row {
+      display: flex; align-items: center; gap: 6px;
+      font-size: 11px; line-height: 1.6;
+    }
+    .quota-name { flex: 1; color: var(--text); }
+    .quota-name .star { color: #fbbf24; }
+    .quota-num { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+    .quota-badge {
+      font-size: 10px; padding: 1px 6px; border-radius: 999px;
+      background: rgba(148, 163, 184, 0.15); color: var(--text-muted);
+    }
+    .quota-badge.cool { background: rgba(239, 68, 68, 0.15); color: #fca5a5; }
+    .quota-badge.ok { background: rgba(34, 197, 94, 0.15); color: #86efac; }
 
     input[type="text"], input[type="password"], select {
       background: var(--bg-input);
@@ -275,12 +299,20 @@
           <input type="password" id="apiKey" placeholder="貼上你的 API Key" autocomplete="off">
         </div>
         <div class="input-group">
-          <label for="modelName">模型名稱</label>
-          <select id="modelName">
-            <option value="gemini-flash-latest">預設：gemini-flash-latest（自動指向最新版，最少 503）</option>
-            <option value="gemini-3.5-flash">備用：gemini-3.5-flash（固定版本）</option>
-            <option value="gemini-3.1-flash-lite">備用：gemini-3.1-flash-lite（輕量版）</option>
-          </select>
+          <label for="modelName">優先使用的模型</label>
+          <div class="mic-row">
+            <select id="modelName" style="flex: 1; min-width: 0;"></select>
+            <button class="btn-icon" id="refreshModelsBtn">🔄 重新偵測</button>
+          </div>
+          <div class="hint">
+            這是「第一順位」，額度滿或忙碌時會<strong>自動換下一個模型</strong>接著跑。
+          </div>
+        </div>
+        <div class="input-group">
+          <label>額度用量（免費額度約台灣時間下午 3 點重置）</label>
+          <div id="quotaPanel" class="quota-panel">
+            <div class="hint">尚無紀錄。轉譯過一次之後這裡就會顯示各模型的用量。</div>
+          </div>
         </div>
         <div class="input-group">
           <label for="micSelect">麥克風（錄「你的聲音」用）</label>
@@ -419,6 +451,7 @@
   </div>
 
   <script src="lib/logger.js"></script>
+  <script src="lib/quota.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

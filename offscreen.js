@@ -616,6 +616,98 @@ async function runPipeline() {
   }
 }
 
+function sleepMs(ms) {
+  return new Promise(r => setTimeout(r, ms));
+}
+
+/** 全部模型都用不了時，給使用者一句看得懂的話 */
+function buildAllBlockedMessage(blocked) {
+  const quota = blocked.filter(b => b.reason === 'rpd' || b.reason === 'cooldown');
+  const names = blocked.map(b => QuotaLib.displayName(b.model)).join('、');
+  if (quota.length === blocked.length && blocked.length > 0) {
+    return `目前可用的模型（${names}）額度都用完了。`
+      + 'Google 的免費額度在台灣時間下午 3 點前後重置，屆時再按「重試」即可'
+      + '（錄音都還在，已完成的段落不用重跑）。';
+  }
+  return `目前所有模型（${names}）都在限流或忙碌中，請過幾分鐘按「重試」。`;
+}
+
+/**
+ * 轉錄一個音訊單位——撞牆就換模型，絕不空等。
+ *
+ * 每個模型有各自獨立的額度桶，所以 429／503 時「換一個模型立刻重送」
+ * 幾乎總是比「等同一個模型恢復」快，而且不會重複燒同一份額度。
+ * 舊版對 429／503 原地重試最多 6 次，是 2026-08-22 連五天轉不出來的成因。
+ *
+ * 模型順序由 QuotaLib 決定：使用者指定的排第一，其餘照版本由新到舊，
+ * 但上一段成功的模型會被優先沿用——同一場會議換模型會讓各段落的
+ * 用字風格不一致，能不換就不換。
+ */
+async function transcribeWithFallback(fileUri, prompt, stepNo, stepName) {
+  const candidates = QuotaLib.orderWithPreferred(
+    await QuotaLib.getModelList(settings.apiKey),
+    settings.model
+  );
+
+  const exhausted = [];   // 這一段已經試過而且撞牆的模型
+  let lastErr = null;
+
+  while (true) {
+    const state = await QuotaLib.load();
+    const remaining = candidates.filter(m => !exhausted.includes(m));
+
+    // 全部試完就收手。這個守衛不能省：pickModel 收到空陣列會退回內建後備清單，
+    // 少了它會變成無限重試已經撞過牆的模型。
+    if (!remaining.length) {
+      throw lastErr || new Error('沒有可用的模型。');
+    }
+
+    const pick = QuotaLib.pickModel(state, remaining, Date.now());
+
+    if (!pick.model) {
+      // 短暫的 RPM 限流就等一下（等完再挑一次）；額度用完則沒必要空等
+      if (remaining.length && QuotaLib.shouldWaitInline(pick.waitMs)) {
+        const sec = Math.ceil(pick.waitMs / 1000);
+        progress(`${stepNo}${stepName}：每分鐘上限已滿，等 ${sec} 秒…`);
+        await sleepMs(pick.waitMs);
+        continue;
+      }
+      throw lastErr || new Error(buildAllBlockedMessage(pick.blocked));
+    }
+
+    const model = pick.model;
+    if (exhausted.length) {
+      progress(`${stepNo}正在轉錄：${stepName}…（改用 ${QuotaLib.displayName(model)}）`);
+    }
+
+    try {
+      const result = await GeminiLib.withRetry(
+        () => GeminiLib.transcribeUnit(settings.apiKey, model, fileUri, prompt),
+        (m) => progress(`${stepNo}${stepName}：${m}`)
+      );
+      await QuotaLib.recordCall(model, 200);
+      const s = await QuotaLib.load();
+      QuotaLib.learnFromSuccess(s, model);
+      await QuotaLib.save(s);
+      return result;
+    } catch (e) {
+      // 失敗的請求一樣消耗額度，所以不論成敗都要記帳
+      await QuotaLib.recordCall(model, e.status || 0);
+      if (!GeminiLib.shouldSwitchModel(e)) throw e;
+
+      const s = await QuotaLib.load();
+      QuotaLib.learnFromFailure(s, model, e.status, Date.now());
+      await QuotaLib.save(s);
+
+      exhausted.push(model);
+      lastErr = e;
+      const why = e.status === 429 ? '額度用完' : (e.status === 404 ? '已被停用' : '忙碌中');
+      LogLib.warn(`${QuotaLib.displayName(model)} ${why}（HTTP ${e.status}），改用下一個模型`);
+      progress(`${stepNo}${stepName}：${QuotaLib.displayName(model)}${why}，換下一個模型…`);
+    }
+  }
+}
+
 async function runPipelineInner() {
   const total = units.length;
 
@@ -633,7 +725,8 @@ async function runPipelineInner() {
           progress(`${stepNo}正在上傳：${stepName}…`);
           const { fileUri, fileName } = await GeminiLib.withRetry(
             () => GeminiLib.uploadWav(settings.apiKey, u.wavBlob, `meet_${u.track}_${u.unitIndex}`),
-            (m) => progress(`${stepNo}${stepName}：${m}`)
+            (m) => progress(`${stepNo}${stepName}：${m}`),
+            { retryOn503: true }   // 上傳跟模型無關，塞車時原地重試才有意義
           );
           u.fileUri = fileUri;
           u.fileName = fileName;
@@ -641,9 +734,8 @@ async function runPipelineInner() {
 
         progress(`${stepNo}正在轉錄：${stepName}…（約 1-3 分鐘）`);
         const prompt = GeminiLib.buildPrompt(u.track, u.unitCount > 1);
-        const { text, truncated } = await GeminiLib.withRetry(
-          () => GeminiLib.transcribeUnit(settings.apiKey, settings.model, u.fileUri, prompt),
-          (m) => progress(`${stepNo}${stepName}：${m}`)
+        const { text, truncated } = await transcribeWithFallback(
+          u.fileUri, prompt, stepNo, stepName
         );
 
         u.text = text;

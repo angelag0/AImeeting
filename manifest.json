@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "雙軌錄音逐字稿助手 V5",
-  "version": "5.3.0",
+  "version": "5.4.1",
   "description": "把「分頁的聲音」和「你的麥克風」分兩軌錄下來（Google Meet／Teams 網頁版／任何會發出聲音的分頁），可暫停續錄，再用 Gemini AI 做成中文逐字稿；也可以只錄音不轉稿。",
   "permissions": [
     "activeTab",

@@ -39,7 +39,13 @@ const DEFAULT_STATE = {
 
 const HISTORY_LIMIT = 10;
 const PROCESSING_STALL_MS = 20 * 60 * 1000; // 處理中 20 分鐘無進度視為卡住
-const DEFAULT_MODEL = 'gemini-flash-latest'; // 自動指向最新版 Flash：503（伺服器過載）機率遠低於 Pro 系列
+// 預設第一順位模型。不再用 gemini-flash-latest 這種 -latest 別名：
+// Google 2026-08-13 把它偷偷指向剛上市的 gemini-3.7-flash，而新模型的免費
+// 額度極小（429 回報 limit: 20），使用者連五天轉不出逐字稿。改成指定具體
+// 版本，並由 lib/quota.js 動態發現清單、撞牆自動換下一個模型。
+const DEFAULT_MODEL = 'gemini-3.7-flash';
+// 舊設定裡殘留的 -latest 別名，讀到就換掉（見 migrateLegacyModel）
+const LEGACY_MODELS = ['gemini-flash-latest', 'gemini-pro-latest', 'gemini-2.5-flash'];
 const DEBUG_LOG_LIMIT = 1200;               // 除錯記錄環形緩衝（storage.local）
 
 // ------------------------------------------------------------
@@ -178,6 +184,27 @@ function applyKeepAwake(state) {
 // SW 每次被喚醒（含瀏覽器啟動）都會執行到這裡：對帳 badge 與狀態
 reconcileState().catch(() => {});
 chrome.runtime.onStartup.addListener(() => { reconcileState().catch(() => {}); });
+
+/**
+ * 把舊設定裡的 -latest 別名換成具體版本。
+ *
+ * 使用者的設定是存在 storage 裡的，光改 DEFAULT_MODEL 常數不會動到既有設定，
+ * 他會繼續用 gemini-flash-latest 撞牆。這裡在載入與更新時各清一次。
+ * （gemini-2.5-flash 也一併換掉：對 2026-06 後建立的帳號已回 404。）
+ */
+async function migrateLegacyModel() {
+  try {
+    const { modelName } = await chrome.storage.local.get(['modelName']);
+    if (modelName && LEGACY_MODELS.includes(modelName)) {
+      await chrome.storage.local.set({ modelName: DEFAULT_MODEL });
+      LogLib.info(`設定遷移：模型 ${modelName} → ${DEFAULT_MODEL}`);
+    }
+  } catch (e) { /* 遷移失敗不該擋住擴充啟動 */ }
+}
+
+chrome.runtime.onInstalled.addListener(() => { migrateLegacyModel().catch(() => {}); });
+chrome.runtime.onStartup.addListener(() => { migrateLegacyModel().catch(() => {}); });
+migrateLegacyModel().catch(() => {});
 
 // ------------------------------------------------------------
 // Offscreen document 管理

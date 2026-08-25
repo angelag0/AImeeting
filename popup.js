@@ -5,7 +5,7 @@
 // 就算 service worker 被回收、popup 關掉再開，狀態也不會消失）。
 // ============================================================
 
-const DEFAULT_MODEL = 'gemini-flash-latest';
+const DEFAULT_MODEL = 'gemini-3.7-flash';
 
 LogLib.init('popup', entries =>
   chrome.runtime.sendMessage({ target: 'background', type: 'debug-log', entries }).catch(() => {})
@@ -16,6 +16,7 @@ const el = {
   apiKey: document.getElementById('apiKey'),
   exportLogBtn: document.getElementById('exportLogBtn'),
   modelName: document.getElementById('modelName'),
+  refreshModelsBtn: document.getElementById('refreshModelsBtn'),
   micSelect: document.getElementById('micSelect'),
   micTestBtn: document.getElementById('micTestBtn'),
   levelBar: document.getElementById('levelBar'),
@@ -114,7 +115,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     ['apiKey', 'modelName', 'micDeviceId', 'saveRecording', 'recordOnly']
   );
   if (settings.apiKey) el.apiKey.value = settings.apiKey;
-  setModelValue(settings.modelName);
+  await fillModelOptions(settings.modelName, false);
+  await renderQuotaPanel();
   el.saveRecording.checked = !!settings.saveRecording;
   el.recordOnly.checked = !!settings.recordOnly;
 
@@ -173,6 +175,24 @@ function bindEvents() {
   });
 
   el.exportLogBtn.addEventListener('click', exportDebugLog);
+
+  el.refreshModelsBtn.addEventListener('click', async () => {
+    const { apiKey } = await chrome.storage.local.get(['apiKey']);
+    if (!apiKey) {
+      el.refreshModelsBtn.textContent = '⚠️ 請先填 API Key';
+      setTimeout(() => { el.refreshModelsBtn.textContent = '🔄 重新偵測可用模型'; }, 2000);
+      return;
+    }
+    el.refreshModelsBtn.disabled = true;
+    el.refreshModelsBtn.textContent = '偵測中…';
+    const list = await fillModelOptions(el.modelName.value, true);
+    await renderQuotaPanel();
+    el.refreshModelsBtn.textContent = `✓ 找到 ${list.length} 個可用模型`;
+    setTimeout(() => {
+      el.refreshModelsBtn.textContent = '🔄 重新偵測可用模型';
+      el.refreshModelsBtn.disabled = false;
+    }, 2500);
+  });
   el.micTestBtn.addEventListener('click', toggleMicTest);
   el.importBtn.addEventListener('click', openImportPage);
   el.startBtn.addEventListener('click', handleStart);
@@ -196,6 +216,36 @@ function toggleSection(toggle, body) {
 }
 
 /**
+ * 填模型選單。
+ *
+ * 清單不再寫死——寫死的版本會被 Google 停用（2.5 系列就是這樣消失的），
+ * 而 -latest 別名又會被偷偷改指向（2026-08-13 的災情）。改成用 models.list
+ * 動態取得，快取一天。這裡只讀快取，不主動打 API；要更新按「重新偵測」。
+ */
+async function fillModelOptions(preferred, forceRefresh) {
+  let list;
+  try {
+    const { apiKey } = await chrome.storage.local.get(['apiKey']);
+    list = await QuotaLib.getModelList(apiKey || '', !!forceRefresh);
+  } catch (e) {
+    list = QuotaLib.FALLBACK_MODELS.slice();
+  }
+
+  el.modelName.innerHTML = '';
+  list.forEach((m, i) => {
+    const opt = document.createElement('option');
+    opt.value = m;
+    const rpm = QuotaLib.defaultRpm(m);
+    const tag = i === 0 ? '（最新）' : (rpm >= 15 ? '（額度最寬）' : '');
+    opt.textContent = `${QuotaLib.displayName(m)}${tag}`;
+    el.modelName.appendChild(opt);
+  });
+
+  setModelValue(preferred);
+  return list;
+}
+
+/**
  * 套用已存的模型設定。
  * 不在選單裡的值（舊版帶過來的、或手動改過 storage 的）要補一個選項——
  * 否則 select 會靜默變成第一項，使用者按下「儲存設定」就把設定改掉了。
@@ -209,6 +259,57 @@ function setModelValue(value) {
     el.modelName.appendChild(opt);
   }
   el.modelName.value = v;
+}
+
+/** 額度面板：每個模型這分鐘用了幾次、今天用了幾次、有沒有在冷卻 */
+async function renderQuotaPanel() {
+  const panel = document.getElementById('quotaPanel');
+  if (!panel) return;
+
+  let rows = [];
+  try {
+    const list = await QuotaLib.getModelList('', false);
+    rows = await QuotaLib.getSummary(list);
+  } catch (e) { /* 讀不到就顯示空狀態 */ }
+
+  const used = rows.filter(r => r.todayUsed > 0 || r.cooldownMs > 0);
+  if (!used.length) {
+    panel.innerHTML = '<div class="hint">尚無紀錄。轉譯過一次之後這裡就會顯示各模型的用量。</div>';
+    return;
+  }
+
+  panel.innerHTML = '';
+  for (const r of rows) {
+    const row = document.createElement('div');
+    row.className = 'quota-row';
+
+    const name = document.createElement('span');
+    name.className = 'quota-name';
+    name.innerHTML = (r.isLastGood ? '<span class="star">★</span> ' : '')
+      + QuotaLib.displayName(r.model);
+
+    const num = document.createElement('span');
+    num.className = 'quota-num';
+    const rpd = r.rpdObserved ? `／今日 ${r.todayUsed}/${r.rpdObserved}` : `／今日 ${r.todayUsed}`;
+    num.textContent = `本分鐘 ${r.rpmUsed}/${r.rpmLimit}${rpd}`;
+
+    const badge = document.createElement('span');
+    if (r.cooldownMs > 0) {
+      badge.className = 'quota-badge cool';
+      badge.textContent = `冷卻 ${Math.ceil(r.cooldownMs / 60000)} 分`;
+    } else if (r.rpdObserved && r.todayUsed >= r.rpdObserved) {
+      badge.className = 'quota-badge cool';
+      badge.textContent = '額度滿';
+    } else {
+      badge.className = 'quota-badge ok';
+      badge.textContent = '可用';
+    }
+
+    row.appendChild(name);
+    row.appendChild(num);
+    row.appendChild(badge);
+    panel.appendChild(row);
+  }
 }
 
 // ============================================================
