@@ -63,7 +63,7 @@ for f in *.js lib/*.js tests/*.js; do node --check "$f"; done   # 語法檢查
 要從使用者的電腦救回逐字稿或查哪一軌沒聲音：資料在 Chrome 設定檔的
 `Local Extension Settings\<擴充功能 ID>\`（leveldb）。鍵 `history` 是逐字稿歷史的 JSON 陣列；
 鍵 `debugLog` 有每一段的峰值，看得出哪一軌從什麼時候開始無聲。錄音只留在幕後頁面的記憶體，
-逐字稿成功後就釋放；沒勾「逐字稿完成後也保存錄音檔」就不會有 WAV。
+使用者清除或開新的一場就釋放；沒勾「錄音結束就先保存錄音檔」就不會有 WAV。
 
 測試 Gemini 相關改動時注意免費額度：**Flash 系列只有 5 RPM、Flash Lite 15 RPM**
 （2026-08-22 於 AI Studio 額度頁實測），每日上限 Google 不公開。節流依模型計算，

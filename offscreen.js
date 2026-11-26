@@ -6,7 +6,7 @@
 // service worker 會被 30 秒閒置回收——這根治了 V3「轉錄到一半背景
 // 程式被回收、整場錄音蒸發」的致命問題。
 //
-// 音訊備援：所有段落的 PCM 都保留在這裡，直到逐字稿全部成功才釋放。
+// 音訊備援：所有段落的 PCM 都保留在這裡，直到使用者清除才釋放。
 // 任何失敗都可以「只重跑失敗的段落」或「下載錄音檔」。
 //
 // 匯入音檔（import.html 選檔）也走進這裡：讀成 PCM 塞進 segments 之後，
@@ -361,6 +361,10 @@ async function stopAndProcess(reason) {
       recordingWarnings.push('「分頁的聲音」這軌整場幾乎無聲——請確認開始錄音時停留在正確的分頁。');
     }
 
+    // 先存錄音檔再轉錄（5.5 起）：轉錄要跑好幾分鐘，期間額度用完、網路斷、
+    // 瀏覽器當掉都會讓錄音只剩記憶體裡那一份。先落地到「下載」資料夾才安全。
+    await requestEarlySave();
+
     // 只錄音模式：到此為止，不碰 Gemini。錄音檔由 background 強制下載，
     // 音訊照樣留著——使用者事後想補逐字稿，按「重新轉譯」就有
     if (settings && settings.recordOnly) {
@@ -377,6 +381,26 @@ async function stopAndProcess(reason) {
       // 只要還有音訊就可以重試（retry 會自動重建分組）
       canRetry: units.length > 0 || (trackSamples('me') + trackSamples('others')) > 0
     });
+  }
+}
+
+/**
+ * 請 background 依「錄音結束就先保存錄音檔」設定下載兩軌（只錄音模式一律下載）。
+ * 這一次失敗不擋轉錄、也不在這裡寫警告：完成時 background 會再試一次
+ * （autoSaveDone 去重，成功過就不會存第二份），那次也失敗才提醒使用者，
+ * 免得第二次存成功了，畫面上還掛著一句「請再存一次」。
+ * 轉錄失敗時錯誤卡片本來就有「下載錄音檔」按鈕，活路一直都在。
+ */
+async function requestEarlySave() {
+  try {
+    progress('正在保存錄音檔…');
+    await chrome.runtime.sendMessage({
+      target: 'background',
+      type: 'auto-save-recording',
+      force: !!(settings && settings.recordOnly)
+    });
+  } catch (e) {
+    LogLib.warn('先存錄音檔的請求沒有送達：' + e.message);
   }
 }
 
@@ -881,8 +905,8 @@ async function retranscribe() {
 
 // ------------------------------------------------------------
 // 錄音檔下載：兩軌各組成一個 WAV
-// 兩種觸發——失敗時使用者手動按「下載錄音檔」，或成功後 background 依
-// 「完成後也保存錄音檔」設定自動呼叫（都走同一條路：background 代發 downloads）
+// 兩種觸發——使用者手動按「下載錄音檔」，或錄音一結束 background 依
+// 「錄音結束就先保存錄音檔」設定自動呼叫（都走同一條路：background 代發 downloads）
 // ------------------------------------------------------------
 
 function prepareDownload() {

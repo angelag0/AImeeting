@@ -320,6 +320,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       );
       return false;
 
+    case 'auto-save-recording':
+      // 錄音一結束、轉錄開始前先存（5.5 起）。這一次失敗不寫警告：
+      // onPipelineDone 會再試一次，那次也失敗才提醒使用者。
+      maybeAutoSaveRecording([], !!message.force)
+        .then(() => sendResponse({ ok: true }))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
+
     case 'pipeline-done':
       // offscreen 等這個 ack 才認定結果已送達——一定要 sendResponse。
       // 5.1 起音訊不隨 ack 釋放、offscreen 也不關閉：使用者可能要重新轉譯。
@@ -781,10 +789,12 @@ async function handleDownloadRecording() {
 }
 
 /**
- * 「完成後也保存錄音檔」選項（設定裡的勾選框）：轉錄成功時自動把兩軌存成 WAV。
- * 失敗一律降級成警告——逐字稿已經拿到了，不能因為存檔失敗把整場變成錯誤狀態。
- * autoSaveDone 去重：完成訊息可能因 ack 沒送達而被 offscreen 重送，
- * 重送時不可以再下載一份。
+ * 「錄音結束就先保存錄音檔」選項（設定裡的勾選框）：自動把兩軌存成 WAV。
+ * 呼叫兩次：錄音一結束、轉錄開始前先存一次（offscreen 的 auto-save-recording）；
+ * 轉錄完成時再呼叫一次當作補救，前一次成功過就直接跳過。
+ * 失敗一律降級成警告，不能因為存檔失敗把整場變成錯誤狀態。
+ * autoSaveDone 去重：兩次呼叫、加上完成訊息可能因 ack 沒送達而被 offscreen 重送，
+ * 都不可以再下載一份。
  * @param {boolean} force 「只錄音」模式用：那場的產出就是錄音檔本身，
  *   不管有沒有勾選項都要存，不然使用者等於什麼都沒拿到。
  */
@@ -864,8 +874,8 @@ chrome.downloads.onChanged.addListener((delta) => {
 async function onPipelineDone({ transcript, warnings, durationSec, recordOnly }) {
   const finalWarnings = [...(warnings || [])];
 
-  // 自動保存錄音檔一定要在 ack 送出「之前」做完：offscreen 收到 ack 就釋放音訊。
-  // （blob URL 一旦建立就自己活著，之後 offscreen 丟掉 Blob 變數也不影響下載）
+  // 正常情況錄音一結束就存過了（autoSaveDone），這裡直接跳過；
+  // 那一次失敗或沒送達，這裡補存，再失敗才寫進警告。
   await maybeAutoSaveRecording(finalWarnings, !!recordOnly);
 
   // 寫入歷史（storage.local：關瀏覽器也不會消失）
