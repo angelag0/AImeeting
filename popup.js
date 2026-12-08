@@ -22,6 +22,10 @@ const el = {
   levelBar: document.getElementById('levelBar'),
   saveRecording: document.getElementById('saveRecording'),
   recordOnly: document.getElementById('recordOnly'),
+  handoffGroup: document.getElementById('handoffGroup'),
+  handoffLocal: document.getElementById('handoffLocal'),
+  handoffGemini: document.getElementById('handoffGemini'),
+  handoffStatus: document.getElementById('handoffStatus'),
   saveBtn: document.getElementById('saveBtn'),
   saveFeedback: document.getElementById('saveFeedback'),
   settingsToggle: document.getElementById('settingsToggle'),
@@ -125,6 +129,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   await refreshMicPermission();
   await renderHistory();
   bindEvents();
+  initHandoff();   // 不 await：要啟動本機程式才問得到，不能讓它拖慢整個視窗
 
   try {
     const response = await chrome.runtime.sendMessage({ target: 'background', action: 'getState' });
@@ -173,6 +178,17 @@ function bindEvents() {
     await chrome.storage.local.set({ saveRecording: el.saveRecording.checked });
     showFeedback(el.saveFeedback);
   });
+
+  // 同上：錄音結束、檔案存好才生效，勾了就存
+  for (const box of [el.handoffLocal, el.handoffGemini]) {
+    box.addEventListener('change', async () => {
+      await chrome.storage.local.set({
+        handoffLocal: el.handoffLocal.checked,
+        handoffGemini: el.handoffGemini.checked
+      });
+      showFeedback(el.saveFeedback);
+    });
+  }
 
   el.exportLogBtn.addEventListener('click', exportDebugLog);
 
@@ -995,6 +1011,54 @@ function formatTranscript(text) {
   html = html.replace(/\n/g, '<br>');
   return html;
 }
+
+// ============================================================
+// 交給本機的逐字稿程式（選用：這台電腦有裝才出現）
+// ============================================================
+
+// 跟 background.js 的 HANDOFF_HOST 是同一個名字，改動要同步
+const HANDOFF_HOST = 'com.aimeeting.transcribe';
+
+/**
+ * 問本機程式在不在。問不到（沒裝、沒登記）就整組選項不顯示：
+ * 這個擴充是公開的，大多數人的電腦上沒有那支程式，看到勾了沒反應的選項只會困惑。
+ */
+async function initHandoff() {
+  let info = null;
+  try {
+    info = await chrome.runtime.sendNativeMessage(HANDOFF_HOST, { action: 'ping' });
+  } catch (e) { /* 沒裝：維持隱藏 */ }
+  if (!info || !info.ok) return;
+
+  const saved = await chrome.storage.local.get(['handoffLocal', 'handoffGemini']);
+  el.handoffLocal.checked = !!saved.handoffLocal;
+  el.handoffGemini.checked = !!saved.handoffGemini;
+  el.handoffGroup.classList.remove('hidden');
+  handoffInfo = info;
+  await renderHandoffStatus();
+}
+
+let handoffInfo = null;
+
+/** 兩行：這台缺什麼（缺了那個選項勾了也轉不了）、上一次交出去的結果 */
+async function renderHandoffStatus() {
+  if (!handoffInfo) return;
+  const lines = [];
+  if (!handoffInfo.local) lines.push('注意：這台電腦還沒裝本機轉檔用的模型，「在這台電腦轉」現在轉不了。');
+  if (!handoffInfo.geminiKey) lines.push('注意：本機程式那邊還沒存 Gemini 金鑰，「送 Gemini 轉」現在送不出去。');
+  const { lastHandoff } = await chrome.storage.local.get(['lastHandoff']);
+  if (lastHandoff && lastHandoff.message) {
+    const when = new Date(lastHandoff.at).toLocaleString('zh-TW', { hour12: false });
+    lines.push(`上一次（${when}）：${lastHandoff.ok ? '' : '沒有開始轉。'}${lastHandoff.message}`);
+  }
+  el.handoffStatus.textContent = lines.join('\n');
+  el.handoffStatus.style.whiteSpace = 'pre-line';
+}
+
+// 視窗開著的時候交出去了，結果要當場看得到
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes.lastHandoff) renderHandoffStatus();
+});
 
 function showFeedback(feedbackEl, text) {
   if (text) feedbackEl.textContent = text;

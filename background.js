@@ -784,8 +784,69 @@ async function handleDownloadRecording() {
     await chrome.storage.session.set({
       pendingDownloads: [...(saved.pendingDownloads || []), ...ids]
     });
+    const h = await chrome.storage.session.get(['handoffIds']);
+    await chrome.storage.session.set({ handoffIds: [...(h.handoffIds || []), ...ids] });
   });
   return { success: true, count: ids.length };
+}
+
+// ------------------------------------------------------------
+// 交給本機的逐字稿程式（選用）
+// 錄音檔「存好」的那一刻，用 Chrome 原生訊息叫這台電腦上的程式去轉。
+// 只在使用者於設定勾了選項、而且那支程式有登記時才會發生；
+// 沒裝的電腦上 sendNativeMessage 直接失敗，設定裡那組選項也不會顯示。
+// ------------------------------------------------------------
+
+// 跟 popup.js 的 HANDOFF_HOST 是同一個名字，改動要同步
+const HANDOFF_HOST = 'com.aimeeting.transcribe';
+
+/**
+ * 這一批下載全部結束後呼叫（呼叫端都在序列化佇列內，這裡只碰 storage）。
+ * 先清掉 handoffIds 再交出去：onChanged 與 countLiveDownloads 兩條路都會走到這裡，
+ * 不先清就會同一批交兩次。
+ */
+async function flushHandoff() {
+  const saved = await chrome.storage.session.get(['handoffIds']);
+  const ids = saved.handoffIds || [];
+  if (ids.length === 0) return;
+  await chrome.storage.session.set({ handoffIds: [] });
+  handoffToLocal(ids);   // 不 await：啟動本機程式要一兩秒，不能卡住狀態佇列
+}
+
+async function handoffToLocal(ids) {
+  try {
+    const opt = await chrome.storage.local.get(['handoffLocal', 'handoffGemini']);
+    if (!opt.handoffLocal && !opt.handoffGemini) return;
+
+    // 只交「真的存好」的檔：被取消或中斷的檔是殘缺的，轉了也是錯的
+    const files = [];
+    for (const id of ids) {
+      try {
+        const [item] = await chrome.downloads.search({ id });
+        if (item && item.state === 'complete' && item.filename) files.push(item.filename);
+      } catch (e) { /* 查不到就不交 */ }
+    }
+    if (files.length === 0) return;
+
+    let reply = null;
+    try {
+      reply = await chrome.runtime.sendNativeMessage(HANDOFF_HOST, {
+        action: 'transcribe',
+        files,
+        local: !!opt.handoffLocal,
+        gemini: !!opt.handoffGemini
+      });
+    } catch (e) {
+      reply = { ok: false, message: '叫不到這台電腦的逐字稿程式（' + e.message + '）。錄音檔已經存好，可以之後再轉。' };
+    }
+    const ok = !!(reply && reply.ok);
+    const message = (reply && reply.message) || (ok ? '已交給本機的逐字稿程式。' : '本機的逐字稿程式沒有回應。');
+    // 記錄只留結果與檔案數：檔名可能帶會議資訊，不進除錯記錄
+    LogLib[ok ? 'info' : 'warn'](`交給本機逐字稿程式：${ok ? '已啟動' : '沒啟動'}（${files.length} 個檔）`);
+    await chrome.storage.local.set({ lastHandoff: { at: Date.now(), ok, message } });
+  } catch (e) {
+    LogLib.warn('交給本機逐字稿程式發生例外：' + e.message);
+  }
 }
 
 /**
@@ -844,6 +905,7 @@ async function countLiveDownloads() {
     await chrome.storage.session.set({ pendingDownloads: alive });
     if (alive.length === 0) {
       chrome.runtime.sendMessage({ target: 'offscreen', type: 'revoke-download' }).catch(() => {});
+      await flushHandoff();   // onChanged 漏掉的那一批，在這裡補交
     }
   }
   return alive.length;
@@ -863,6 +925,7 @@ chrome.downloads.onChanged.addListener((delta) => {
     await chrome.storage.session.set({ pendingDownloads: pending });
     if (pending.length === 0) {
       chrome.runtime.sendMessage({ target: 'offscreen', type: 'revoke-download' }).catch(() => {});
+      await flushHandoff();
     }
   });
 });

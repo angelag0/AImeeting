@@ -336,6 +336,23 @@
             檔案不小：一小時的錄音兩軌合計約 230MB，建議聽完就刪。
           </div>
         </div>
+        <!-- 這台電腦裝了本機的逐字稿程式才顯示（popup.js 的 initHandoff 問得到才拿掉 hidden） -->
+        <div class="input-group hidden" id="handoffGroup">
+          <label>錄音檔存好之後，交給這台電腦的逐字稿程式再轉一次</label>
+          <label class="check-row" for="handoffLocal">
+            <input type="checkbox" id="handoffLocal">
+            <span>在這台電腦轉（錄音不離開電腦）</span>
+          </label>
+          <label class="check-row" for="handoffGemini">
+            <input type="checkbox" id="handoffGemini">
+            <span>送 Gemini 轉（錄音會送到 Google）</span>
+          </label>
+          <div class="hint">
+            兩個可以都勾，都不勾就只存檔。錄音檔一存好就開始轉（自動保存，或按「⬇ 下載錄音檔」都算），
+            勾了就馬上生效。
+          </div>
+          <div class="hint" id="handoffStatus"></div>
+        </div>
         <div class="input-group">
           <label class="check-row" for="recordOnly">
             <input type="checkbox" id="recordOnly">
