@@ -446,8 +446,9 @@ async function handleStart() {
       return { success: false, error: (result && result.error) || '啟動錄音失敗。', state };
     }
 
-    // 新的一場：自動保存去重旗標、重轉旗標都要歸零
-    await chrome.storage.session.set({ autoSaveDone: false, retranscribing: false });
+    // 新的一場：自動保存去重旗標、重轉旗標都要歸零。
+    // recTabUrl：這一場錄的是哪個分頁的網址，錄音檔交給本機程式時一起交過去（見 handoffToLocal）
+    await chrome.storage.session.set({ autoSaveDone: false, retranscribing: false, recTabUrl: tab.url });
 
     const newState = await writeState({
       ...DEFAULT_STATE,
@@ -598,8 +599,9 @@ async function handleImportAudio({ files }) {
     return { success: false, error: (result && result.error) || '匯入失敗。', state };
   }
 
-  // 匯入的音檔本來就在使用者電腦上，「完成後也保存錄音檔」再存一份只是重複
-  await chrome.storage.session.set({ autoSaveDone: true, retranscribing: false });
+  // 匯入的音檔本來就在使用者電腦上，「完成後也保存錄音檔」再存一份只是重複。
+  // 匯入的不是從分頁錄的：上一場留下的分頁網址清掉，不能跟著這一場交出去
+  await chrome.storage.session.set({ autoSaveDone: true, retranscribing: false, recTabUrl: '' });
 
   const newState = await writeState({
     ...DEFAULT_STATE,
@@ -784,8 +786,13 @@ async function handleDownloadRecording() {
     await chrome.storage.session.set({
       pendingDownloads: [...(saved.pendingDownloads || []), ...ids]
     });
-    const h = await chrome.storage.session.get(['handoffIds']);
-    await chrome.storage.session.set({ handoffIds: [...(h.handoffIds || []), ...ids] });
+    // handoffLink 在「存檔的當下」就定下來：等下載結束才讀 recTabUrl 的話，
+    // 使用者已經開始錄下一場，交出去的會是下一場的網址
+    const h = await chrome.storage.session.get(['handoffIds', 'recTabUrl']);
+    await chrome.storage.session.set({
+      handoffIds: [...(h.handoffIds || []), ...ids],
+      handoffLink: h.recTabUrl || ''
+    });
   });
   return { success: true, count: ids.length };
 }
@@ -806,14 +813,20 @@ const HANDOFF_HOST = 'com.aimeeting.transcribe';
  * 不先清就會同一批交兩次。
  */
 async function flushHandoff() {
-  const saved = await chrome.storage.session.get(['handoffIds']);
+  const saved = await chrome.storage.session.get(['handoffIds', 'handoffLink']);
   const ids = saved.handoffIds || [];
   if (ids.length === 0) return;
-  await chrome.storage.session.set({ handoffIds: [] });
-  handoffToLocal(ids);   // 不 await：啟動本機程式要一兩秒，不能卡住狀態佇列
+  await chrome.storage.session.set({ handoffIds: [], handoffLink: '' });
+  handoffToLocal(ids, saved.handoffLink || '');   // 不 await：啟動本機程式要一兩秒，不能卡住狀態佇列
 }
 
-async function handoffToLocal(ids) {
+/**
+ * @param {number[]} ids 這一批下載的編號
+ * @param {string} link 這一場錄的那個分頁的網址（匯入的音檔沒有，給空字串）。
+ *   本機程式拿它認這場會是哪個案子的（同一個會議連結在哪個案子的聊天紀錄裡出現過）。
+ *   只交給這台電腦的程式：不送 Gemini、不進除錯記錄。
+ */
+async function handoffToLocal(ids, link) {
   try {
     const opt = await chrome.storage.local.get(['handoffLocal', 'handoffGemini']);
     if (!opt.handoffLocal && !opt.handoffGemini) return;
@@ -834,7 +847,8 @@ async function handoffToLocal(ids) {
         action: 'transcribe',
         files,
         local: !!opt.handoffLocal,
-        gemini: !!opt.handoffGemini
+        gemini: !!opt.handoffGemini,
+        link: link || ''
       });
     } catch (e) {
       reply = { ok: false, message: '叫不到這台電腦的逐字稿程式（' + e.message + '）。錄音檔已經存好，可以之後再轉。' };
