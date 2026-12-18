@@ -35,6 +35,29 @@ let retryNote = null;                    // 重新轉譯的提醒（獨立於 re
 
 const WHOLE_TRACK_MAX_SEC = 45 * 60;     // 總長 ≤45 分鐘：整軌一個請求（與會者 A/B 一致性最好）
 const UNIT_TARGET_SEC = 20 * 60;         // 超過 45 分鐘：以 20 分鐘為單位分段轉錄
+// transcribe-1 只對 15 分鐘以內的錄音分說話者（官方 transcribe 頁），留 1 分鐘餘裕
+const STT_DIARIZE_MAX_SEC = 14 * 60;
+
+// 兩個版本（5.8 起，使用者 2026-12-18：「預設兩個各轉一次」，比哪個分人分得準）：
+// - stt：語音轉文字專用的 transcribe-1。分人是模型內建的功能，但只能分 15 分鐘以內，
+//        所以「其他與會者」軌切成 ≤14 分鐘一段，每段重新編 A、B（名字後面標第幾段）。
+// - llm：一般模型（預設 Gemini 4 Hydrogen），照提示詞「聽音色」分人，整軌一次轉，
+//        整場的 A、B 前後一致；額度滿或忙碌時照舊換 flash 系列接手。
+// stt 失敗不換別的模型接手：它是拿來跟 llm 比的，換成 flash 就比不出來了。
+const VARIANTS = {
+  stt: { key: 'stt', name: '版本一（Transcribe 1）' },
+  llm: { key: 'llm', name: '版本二（一般模型）' }
+};
+
+/** 設定裡的「轉法」→ 這一場要轉哪幾個版本 */
+function variantsForMode(mode) {
+  if (mode === 'stt') return ['stt'];
+  if (mode === 'llm') return ['llm'];
+  return ['stt', 'llm'];   // 預設：兩個都轉
+}
+
+let partialDone = false;   // 有一個版本轉好、另一個沒轉完，結果已交出去（開新的一場不該被擋）
+let builtForMode = null;   // units 是照哪個「轉法」分的（重新轉譯時轉法改了就整個重分）
 const TRACK_SILENT_PEAK = 0.01;          // 整軌最大振幅低於此值 → 視為錄到無聲
 
 // VAD 靜音剪除：長靜音送給模型會產生「幻聽」（模型憑空編出發言，
@@ -211,7 +234,7 @@ async function handleStart({ streamId, micDeviceId, settings: s }) {
   if (pipelineRunning) {
     throw new Error('上一場的逐字稿還在處理中。');
   }
-  if (units.some(u => u.status !== 'done')) {
+  if (units.some(u => u.status !== 'done') && !partialDone) {
     throw new Error('上一場還有未完成的逐字稿，請先按「重試」完成或按「放棄」。');
   }
 
@@ -372,6 +395,7 @@ async function stopAndProcess(reason) {
       return;
     }
 
+    await resetLastGood();
     buildUnits();
     await runPipeline();
   } catch (err) {
@@ -428,7 +452,7 @@ async function receiveImportFiles({ files, settings: s }) {
   if (pipelineRunning) {
     throw new Error('上一場的逐字稿還在處理中，請等它跑完。');
   }
-  if (units.some(u => u.status !== 'done')) {
+  if (units.some(u => u.status !== 'done') && !partialDone) {
     throw new Error('上一場還有未完成的逐字稿，請先按「重試」完成或按「放棄」。');
   }
 
@@ -515,6 +539,7 @@ async function processImport(received) {
   }
   recordingWarnings.push('本場逐字稿由匯入的音檔產生（非即時錄音）。');
 
+  await resetLastGood();
   buildUnits();
   await runPipeline();
 }
@@ -530,7 +555,10 @@ function fmtSec(sec) {
 
 function buildUnits() {
   units = [];
+  partialDone = false;
   const SR = AudioLib.SAMPLE_RATE;
+  builtForMode = (settings && settings.mode) || 'both';
+  const variants = variantsForMode(builtForMode);
 
   // 「我」軌排前面：合併時同一秒的發言，「我」會排在其他人之前（穩定排序）
   for (const track of ['me', 'others']) {
@@ -575,47 +603,75 @@ function buildUnits() {
       }
     }
 
-    // 3. 依「濃縮後」長度分組（沿用原本的整軌／20 分鐘邏輯）
+    // 3. 依「濃縮後」長度分組，每個版本各分一次
     const totalSec = condSamples / SR;
-    let groups;
-    if (totalSec <= WHOLE_TRACK_MAX_SEC) {
-      groups = [pieces];
-    } else {
-      groups = [];
-      let cur = [];
-      let curSamples = 0;
-      for (const p of pieces) {
-        cur.push(p);
-        curSamples += p.samples;
-        if (curSamples >= UNIT_TARGET_SEC * SR) {
-          groups.push(cur);
-          cur = [];
-          curSamples = 0;
+    for (const variant of variants) {
+      let groups;
+      if (variant === 'stt' && track === 'others') {
+        // 版本一的「其他與會者」：塞滿 14 分鐘就換下一段（片段本身 ≤10 分鐘，不會單一片段超過）
+        groups = packPieces(pieces, STT_DIARIZE_MAX_SEC * SR);
+      } else if (totalSec <= WHOLE_TRACK_MAX_SEC) {
+        groups = [pieces];
+      } else {
+        groups = [];
+        let cur = [];
+        let curSamples = 0;
+        for (const p of pieces) {
+          cur.push(p);
+          curSamples += p.samples;
+          if (curSamples >= UNIT_TARGET_SEC * SR) {
+            groups.push(cur);
+            cur = [];
+            curSamples = 0;
+          }
         }
+        if (cur.length > 0) groups.push(cur);
       }
-      if (cur.length > 0) groups.push(cur);
-    }
 
-    let offsetSamples = 0;
-    groups.forEach((g, i) => {
-      const gSamples = g.reduce((a, p) => a + p.samples, 0);
-      units.push({
-        track,
-        unitIndex: i,
-        unitCount: groups.length,
-        offsetSec: offsetSamples / SR,   // 濃縮座標；合併時經 cutMap 還原
-        cutMap,
-        wavBlob: AudioLib.buildWavBlob(g.flatMap(p => p.pcmParts), gSamples),
-        status: 'pending',   // pending | done | failed
-        fileUri: null,
-        fileName: null,
-        text: null,
-        truncated: false,
-        error: null
+      let offsetSamples = 0;
+      groups.forEach((g, i) => {
+        const gSamples = g.reduce((a, p) => a + p.samples, 0);
+        units.push({
+          variant,
+          track,
+          unitIndex: i,
+          unitCount: groups.length,
+          offsetSec: offsetSamples / SR,   // 濃縮座標；合併時經 cutMap 還原
+          cutMap,
+          wavBlob: AudioLib.buildWavBlob(g.flatMap(p => p.pcmParts), gSamples),
+          status: 'pending',   // pending | done | failed
+          fileUri: null,
+          fileName: null,
+          text: null,
+          truncated: false,
+          model: null,         // 實際轉這一段的模型（版本二可能換成 flash 接手）
+          error: null
+        });
+        offsetSamples += gSamples;
       });
-      offsetSamples += gSamples;
-    });
+    }
   }
+
+  // 版本一整個排在前面：先拿到 transcribe-1 的結果，版本二再跑
+  units.sort((a, b) => (a.variant === b.variant ? 0 : (a.variant === 'stt' ? -1 : 1)));
+}
+
+/** 把片段依序塞進「每組不超過 maxSamples」的組（貪婪；單一片段本身不切） */
+function packPieces(pieces, maxSamples) {
+  const groups = [];
+  let cur = [];
+  let curSamples = 0;
+  for (const p of pieces) {
+    if (cur.length > 0 && curSamples + p.samples > maxSamples) {
+      groups.push(cur);
+      cur = [];
+      curSamples = 0;
+    }
+    cur.push(p);
+    curSamples += p.samples;
+  }
+  if (cur.length > 0) groups.push(cur);
+  return groups;
 }
 
 // ------------------------------------------------------------
@@ -638,6 +694,21 @@ async function runPipeline() {
   } finally {
     pipelineRunning = false;
   }
+}
+
+/**
+ * 新的一場開轉前，忘掉「上一段成功的模型」。
+ * 它是為了同一場會議各段用字一致才沿用的；跨場還沿用，使用者在設定選的
+ * 第一順位（例如 5.8 起預設的 4 Hydrogen）就會被上一場的 flash 一直搶走。
+ */
+async function resetLastGood() {
+  try {
+    const s = await QuotaLib.load();
+    if (s.lastGood) {
+      s.lastGood = null;
+      await QuotaLib.save(s);
+    }
+  } catch (e) { /* 清不掉只是順序不理想，不擋轉錄 */ }
 }
 
 function sleepMs(ms) {
@@ -667,11 +738,24 @@ function buildAllBlockedMessage(blocked) {
  * 但上一段成功的模型會被優先沿用——同一場會議換模型會讓各段落的
  * 用字風格不一致，能不換就不換。
  */
-async function transcribeWithFallback(fileUri, prompt, stepNo, stepName) {
-  const candidates = QuotaLib.orderWithPreferred(
-    await QuotaLib.getModelList(settings.apiKey),
-    settings.model
-  );
+async function transcribeWithFallback(u, stepNo, stepName) {
+  const fileUri = u.fileUri;
+  const isStt = u.variant === 'stt';
+  // 版本一只用 transcribe-1，不換別的模型接手（見檔頭 VARIANTS 的說明）
+  const candidates = isStt
+    ? [QuotaLib.STT_MODEL]
+    : QuotaLib.orderWithPreferred(
+        await QuotaLib.getModelList(settings.apiKey),
+        settings.model
+      );
+  const prompt = isStt ? null : GeminiLib.buildPrompt(u.track, u.unitCount > 1);
+  const sttOpts = isStt
+    ? {
+        diarization: u.track === 'others',
+        fixedLabel: u.track === 'me' ? '我' : null,
+        chunkNo: u.track === 'others' && u.unitCount > 1 ? u.unitIndex + 1 : null
+      }
+    : null;
 
   const exhausted = [];   // 這一段已經試過而且撞牆的模型
   let lastErr = null;
@@ -706,13 +790,19 @@ async function transcribeWithFallback(fileUri, prompt, stepNo, stepName) {
 
     try {
       const result = await GeminiLib.withRetry(
-        () => GeminiLib.transcribeUnit(settings.apiKey, model, fileUri, prompt),
+        () => isStt
+          ? GeminiLib.transcribeUnitStt(settings.apiKey, model, fileUri, sttOpts)
+          : GeminiLib.transcribeUnit(settings.apiKey, model, fileUri, prompt),
         (m) => progress(`${stepNo}${stepName}：${m}`)
       );
       await QuotaLib.recordCall(model, 200);
-      const s = await QuotaLib.load();
-      QuotaLib.learnFromSuccess(s, model);
-      await QuotaLib.save(s);
+      // 「上一段成功的模型優先沿用」只對版本二的輪替有意義；transcribe-1 不在那份清單裡
+      if (!isStt) {
+        const s = await QuotaLib.load();
+        QuotaLib.learnFromSuccess(s, model);
+        await QuotaLib.save(s);
+      }
+      result.model = model;
       return result;
     } catch (e) {
       // 失敗的請求一樣消耗額度，所以不論成敗都要記帳
@@ -732,16 +822,33 @@ async function transcribeWithFallback(fileUri, prompt, stepNo, stepName) {
   }
 }
 
+/** 這一場的 units 有哪幾個版本（照出現順序） */
+function variantsInUnits() {
+  const out = [];
+  for (const u of units) {
+    const v = u.variant || 'llm';
+    if (!out.includes(v)) out.push(v);
+  }
+  return out;
+}
+
 async function runPipelineInner() {
   const total = units.length;
+  const multi = variantsInUnits().length > 1;
+  // 一個版本有一段失敗，這個版本後面的段就先不送（多半也是額度或網路，送了白燒額度），
+  // 但另一個版本照跑：它有自己的模型與額度桶
+  const failedVariants = new Set();
 
     for (const u of units) {
       if (u.status === 'done') continue;
+      const variant = u.variant || 'llm';
+      if (failedVariants.has(variant)) continue;
 
       const trackName = u.track === 'me' ? '你的聲音' : '其他與會者';
-      const stepName = u.unitCount > 1
+      const segName = u.unitCount > 1
         ? `${trackName}（第 ${u.unitIndex + 1}/${u.unitCount} 段）`
         : trackName;
+      const stepName = multi ? `${variant === 'stt' ? '版本一' : '版本二'}・${segName}` : segName;
       const stepNo = `[${units.filter(x => x.status === 'done').length + 1}/${total}] `;
 
       try {
@@ -757,16 +864,17 @@ async function runPipelineInner() {
         }
 
         progress(`${stepNo}正在轉錄：${stepName}…（約 1-3 分鐘）`);
-        const prompt = GeminiLib.buildPrompt(u.track, u.unitCount > 1);
-        const { text, truncated } = await transcribeWithFallback(
-          u.fileUri, prompt, stepNo, stepName
-        );
+        const result = await transcribeWithFallback(u, stepNo, stepName);
+        const text = result.text || '';
 
         u.text = text;
-        u.truncated = truncated;
+        u.truncated = !!result.truncated;
+        u.model = result.model || null;
         u.status = 'done';
         u.error = null;
-        LogLib.info(`轉錄完成：${stepName}，${text.length} 字${truncated ? '（達輸出上限，可能被截斷）' : ''}`);
+        // 只記長度與人數，不記內文（除錯記錄要能放心傳回來）
+        const spk = result.speakers != null ? `，分出 ${result.speakers} 人` : '';
+        LogLib.info(`轉錄完成：${stepName}（${u.model}），${text.length} 字${spk}${u.truncated ? '（達輸出上限，可能被截斷）' : ''}`);
         GeminiLib.deleteFileQuiet(settings.apiKey, u.fileName);
         u.fileName = null;
       } catch (e) {
@@ -775,12 +883,17 @@ async function runPipelineInner() {
         LogLib.error(`轉錄失敗：${stepName}，HTTP ${e.status || '網路/其他'}：${e.apiMessage || e.message}`);
         // 檔案不存在/沒權限時，重試要重新上傳
         if (e.status === 404 || e.status === 403) u.fileUri = null;
-        break; // 後面的單位大概也會失敗（額度/網路），留給「重試」
+        failedVariants.add(variant); // 這個版本後面的段留給「重試」，另一個版本照跑
       }
     }
 
   const unfinished = units.filter(u => u.status !== 'done');
+  const doneVariants = variantsInUnits().filter(v =>
+    units.filter(u => (u.variant || 'llm') === v).every(u => u.status === 'done'));
   if (unfinished.length === 0) {
+    await finishSuccess();
+  } else if (doneVariants.length > 0) {
+    // 有一個版本轉好了：先交出去，沒轉完的那個版本寫進警告，按「重新轉譯」只補它
     await finishSuccess();
   } else {
     const firstErr = unfinished.find(u => u.error);
@@ -793,35 +906,76 @@ async function runPipelineInner() {
   }
 }
 
+/** 版本的顯示名稱：版本二寫出實際用的模型（可能中途換成 flash 接手） */
+function variantTitle(variant, vUnits) {
+  if (variant === 'stt') return VARIANTS.stt.name;
+  const models = [];
+  for (const u of vUnits) if (u.model && !models.includes(u.model)) models.push(u.model);
+  return models.length
+    ? `版本二（${models.map(m => QuotaLib.displayName(m)).join('、')}）`
+    : VARIANTS.llm.name;
+}
+
 async function finishSuccess() {
   progress('正在合併逐字稿…');
 
-  const merged = MergeLib.mergeUnits(units.map(u => ({
-    track: u.track,
-    defaultLabel: u.track === 'me' ? '我' : '與會者 A',
-    offsetSec: u.offsetSec,
-    unitIndex: u.unitIndex,
-    unitCount: u.unitCount,
-    text: u.text,
-    cutMap: u.cutMap
-  })));
-
   // 重轉提醒排最前面：使用者一打開就要先看到「這份是怎麼來的」
   const warnings = retryNote ? [retryNote, ...recordingWarnings] : [...recordingWarnings];
-  if (units.some(u => u.truncated)) {
-    warnings.push('部分段落的逐字稿達到模型輸出上限，結尾可能被截斷。');
-  }
-  if (merged.fallbackCount > 0) {
-    warnings.push(`有 ${merged.fallbackCount} 段逐字稿無法解析時間戳，已以原文照錄附在結尾。`);
+  const versions = [];   // [{ key, name, text }]
+  const variants = variantsInUnits();
+  const multi = variants.length > 1;
+  partialDone = false;
+
+  for (const v of variants) {
+    const vUnits = units.filter(u => (u.variant || 'llm') === v);
+    const title = variantTitle(v, vUnits);
+    const tag = multi ? `${title}：` : '';
+
+    if (!vUnits.every(u => u.status === 'done')) {
+      partialDone = true;
+      const err = (vUnits.find(u => u.error) || {}).error || '沒有轉完。';
+      warnings.push(`${title}沒有轉完：${err}錄音還在，按下面的「🔄 重新轉譯」會只補轉這個版本。`);
+      continue;
+    }
+
+    const merged = MergeLib.mergeUnits(vUnits.map(u => ({
+      track: u.track,
+      defaultLabel: u.track === 'me' ? '我' : '與會者 A',
+      offsetSec: u.offsetSec,
+      unitIndex: u.unitIndex,
+      unitCount: u.unitCount,
+      text: u.text,
+      cutMap: u.cutMap
+    })));
+    versions.push({ key: v, name: title, text: merged.text || '（沒有辨識到任何發言）' });
+
+    if (vUnits.some(u => u.truncated)) {
+      warnings.push(`${tag}部分段落的逐字稿達到模型輸出上限，結尾可能被截斷。`);
+    }
+    if (merged.fallbackCount > 0) {
+      warnings.push(`${tag}有 ${merged.fallbackCount} 段逐字稿無法解析時間戳，已以原文照錄附在結尾。`);
+    }
+    const sttChunks = vUnits.filter(u => u.track === 'others').length;
+    if (v === 'stt' && sttChunks > 1) {
+      warnings.push(`${tag}「其他與會者」切成 ${sttChunks} 段分人，每段重新編 A、B，`
+        + '名字後面標了第幾段；不同段的 A 不一定是同一個人。');
+    }
   }
 
+  // transcript 是給舊畫面與歷史去重用的單一文字；兩個版本時把兩份接在一起
+  const transcript = versions.length === 1
+    ? versions[0].text
+    : versions.map(x => `═══ ${x.name} ═══\n${x.text}`).join('\n\n');
+
   const acked = await sendDone({
-    transcript: merged.text || '（沒有辨識到任何發言）',
+    transcript,
+    versions,
     warnings,
     durationSec: recordingDurationSec
   });
 
-  LogLib.info(`逐字稿完成：${(merged.text || '').length} 字，送達確認 ${acked ? '成功' : '失敗（資料保留，可重試）'}`);
+  LogLib.info(`逐字稿完成：${versions.map(x => `${x.key} ${x.text.length} 字`).join('、')}`
+    + `${partialDone ? '（有版本沒轉完）' : ''}，送達確認 ${acked ? '成功' : '失敗（資料保留，可重試）'}`);
   LogLib.flush(); // 本文件即將被 background 關閉，立刻送出最後一批 log
 
   // 音訊「不」釋放：逐字稿做出來了不代表使用者滿意——漏內容、幻聽都要能重新轉譯。
@@ -870,6 +1024,8 @@ async function sendDone(fields) {
 function releaseAudio() {
   segments = { me: [], others: [] };
   units = [];
+  partialDone = false;
+  builtForMode = null;
   recordingWarnings = [];
   retryNote = null;
   recordingDurationSec = 0;
@@ -886,8 +1042,19 @@ function releaseAudio() {
  * 換過模型／API Key 之後重跑，或上次的結果被截斷。
  */
 async function retranscribe() {
+  // 兩個版本只轉好一個、轉法也沒改：只補沒轉完的那個版本，轉好的不重送（失敗的請求也算額度）
+  const mode = (settings && settings.mode) || 'both';
+  if (partialDone && units.length > 0 && builtForMode === mode) {
+    LogLib.info('重新轉譯：只補沒轉完的版本');
+    for (const u of units) if (u.status === 'failed') u.status = 'pending';
+    retryNote = '這次補轉了上次沒轉完的版本。';
+    await runPipeline();
+    return;
+  }
+
   LogLib.info('重新轉譯');
   units = [];
+  await resetLastGood();
   buildUnits();
 
   if (units.length === 0) {

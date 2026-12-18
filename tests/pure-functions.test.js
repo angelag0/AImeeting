@@ -148,5 +148,68 @@ const importIv = AudioLib.speechIntervals(importSeg, 0.005);
 assert(importIv.length === 1 && importIv[0].start === F && importIv[0].end === F * 3,
   '匯入音檔的統計可直接餵給 VAD，抓出第 2～3 框為有聲');
 
+// ------------------------------------------------------------
+console.log('== 5.8：transcribe-1 的回應轉成「[分:秒]【誰】內容」 ==');
+const GeminiLib = require(path.join(__dirname, '..', 'lib', 'gemini.js'));
+{
+  const w = (word, s, e) => ({ word, startOffset: `${s}s`, endOffset: `${e}s` });
+  const resp = {
+    candidates: [{
+      finishReason: 'STOP',
+      content: { role: 'model', parts: [
+        { audioTranscription: { text: '大家好，今天開會。', speakerLabel: 'spk:3',
+          words: [w('大家', 5.2, 5.6), w('好', 5.6, 5.8), w('開會', 6.0, 6.5)] } },
+        { audioTranscription: { text: '好的 API 先看。', speakerLabel: 'spk:1',
+          words: [w('好的', 65, 65.5), w('API', 65.6, 66), w('先看', 66.1, 66.5)] } },
+        { audioTranscription: { text: '我補充一下。', speakerLabel: 'spk:3',
+          words: [w('我', 70, 70.2), w('補充', 70.2, 70.6)] } }
+      ] }
+    }]
+  };
+  const r = GeminiLib.sttToLines(resp, {});
+  const lines = r.text.split('\n');
+  assert(lines.length === 3, `一個說話段落一行（實際 ${lines.length} 行）`);
+  assert(lines[0] === '[0:05]【與會者 A】大家好，今天開會。', `第一個說話的人標 A、時間取第一個詞（${lines[0]}）`);
+  assert(lines[1] === '[1:05]【與會者 B】好的 API 先看。', `第二個人標 B（${lines[1]}）`);
+  assert(lines[2].startsWith('[1:10]【與會者 A】'), '同一個 speakerLabel 回來還是 A');
+  assert(r.speakers === 2, '回報分出 2 人');
+
+  const parsed = MergeLib.parseEntries(r.text, '與會者 A');
+  assert(parsed.entries.length === 3 && parsed.entries[1].t === 65 && parsed.entries[1].label === '與會者 B',
+    '轉出來的格式合併那一層解析得了');
+
+  const chunk = GeminiLib.sttToLines(resp, { chunkNo: 2 });
+  assert(chunk.text.split('\n')[0].includes('【與會者 A（第 2 段）】'), '切段時名字後面標第幾段');
+  const chunkParsed = MergeLib.parseEntries(chunk.text, '與會者 A');
+  assert(chunkParsed.entries[0].label === '與會者 A（第 2 段）', '帶段號的名字合併時照樣認得');
+
+  const me = GeminiLib.sttToLines(resp, { fixedLabel: '我' });
+  assert(me.text.split('\n').every(l => l.includes('【我】')), '「我」那一軌整段標「我」');
+
+  // 長段落（只有一個人、沒有分人）照停頓切行；英數字之間補空格
+  const longWords = [w('第一句', 0, 1), w('話', 1, 1.2), w('OK', 1.3, 1.5), w('go', 1.6, 1.8),
+    w('第二句', 100, 101), w('話', 101, 101.3)];
+  const long = GeminiLib.sttToLines({ candidates: [{ content: { parts: [
+    { audioTranscription: { text: '一大段', words: longWords } }] } }] }, { fixedLabel: '我' });
+  const ll = long.text.split('\n');
+  assert(ll.length === 2, `超過 90 秒的段落照停頓切成 2 行（實際 ${ll.length}）`);
+  assert(ll[0] === '[0:00]【我】第一句話OK go', `英數字之間補空格、中文直接接（${ll[0]}）`);
+  assert(ll[1].startsWith('[1:40]【我】第二句話'), '第二行的時間取它第一個詞');
+
+  const trunc = GeminiLib.sttToLines({ candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [
+    { audioTranscription: { text: '斷', words: [w('斷', 1, 2)] } }] } }] }, {});
+  assert(trunc.truncated === true, '輸出上限被截斷會回報');
+
+  let threw = false;
+  try { GeminiLib.sttToLines({ candidates: [] }, {}); } catch (e) { threw = true; }
+  assert(threw, '沒有內容時丟出錯誤（不默默回空的逐字稿）');
+
+  assert(GeminiLib.isSttModel('gemini-transcribe-1') && !GeminiLib.isSttModel('gemini-4-hydrogen'),
+    '分得出哪個是語音轉文字專用模型');
+  const tc = GeminiLib.buildThinkingConfig('gemini-4-hydrogen');
+  assert(tc && tc.thinkingLevel === 'low', 'Gemini 4 的思考設定用 low（不收 minimal）');
+  assert(GeminiLib.buildThinkingConfig('gemini-3.8-flash').thinkingLevel === 'minimal', '3.x 照舊用 minimal');
+}
+
 console.log(failures === 0 ? '\n全部通過 ✅' : `\n${failures} 項失敗 ❌`);
 process.exit(failures === 0 ? 0 : 1);

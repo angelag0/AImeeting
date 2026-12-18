@@ -28,7 +28,8 @@ const DEFAULT_STATE = {
   recordOnly: false,     // 這場是「只錄音」模式（不送 Gemini 做逐字稿）
   detail: null,          // 處理中的進度說明
   warning: null,         // 錄音中的即時警告（麥克風無聲等）
-  transcript: null,      // 完成時的逐字稿
+  transcript: null,      // 完成時的逐字稿（兩個版本時是兩份接在一起，給舊畫面與歷史去重用）
+  versions: null,        // 5.8 起：[{ key, name, text }]，一個版本一份（popup 照它顯示分頁）
   warnings: [],          // 完成時的警告清單
   durationSec: null,
   error: null,
@@ -43,9 +44,15 @@ const PROCESSING_STALL_MS = 20 * 60 * 1000; // 處理中 20 分鐘無進度視�
 // Google 2026-08-13 把它偷偷指向剛上市的 gemini-3.7-flash，而新模型的免費
 // 額度極小（429 回報 limit: 20），使用者連五天轉不出逐字稿。改成指定具體
 // 版本，並由 lib/quota.js 動態發現清單、撞牆自動換下一個模型。
-const DEFAULT_MODEL = 'gemini-3.7-flash';
-// 舊設定裡殘留的 -latest 別名，讀到就換掉（見 migrateLegacyModel）
-const LEGACY_MODELS = ['gemini-flash-latest', 'gemini-pro-latest', 'gemini-2.5-flash'];
+// 5.8 起改成 gemini-4-hydrogen（使用者 2026-12-18 選的）：Gemini 4 裡唯一有免費層的一個。
+// 這是「版本二」的第一順位；「版本一」固定用 gemini-transcribe-1（見 offscreen.js 的 VARIANTS）。
+const DEFAULT_MODEL = 'gemini-4-hydrogen';
+// 舊設定裡殘留的別名或已不能直接選的版本，讀到就換掉（見 migrateLegacyModel）。
+// 3.7-flash、3.5-flash 2026-12 起被 Google 轉到 3.8、3.6，已不能在 AI Studio 選。
+const LEGACY_MODELS = ['gemini-flash-latest', 'gemini-pro-latest', 'gemini-2.5-flash',
+  'gemini-3.7-flash', 'gemini-3.5-flash'];
+// 設定裡的「轉法」：both＝兩個版本都轉（預設）、stt＝只用 transcribe-1、llm＝只用一般模型
+const DEFAULT_TRANSCRIBE_MODE = 'both';
 const DEBUG_LOG_LIMIT = 1200;               // 除錯記錄環形緩衝（storage.local）
 
 // ------------------------------------------------------------
@@ -407,7 +414,7 @@ async function handleStart() {
     }
 
     // 讀取設定
-    const settings = await chrome.storage.local.get(['apiKey', 'modelName', 'micDeviceId', 'recordOnly']);
+    const settings = await chrome.storage.local.get(['apiKey', 'modelName', 'micDeviceId', 'recordOnly', 'transcribeMode']);
     const recordOnly = !!settings.recordOnly;
     if (!recordOnly && !settings.apiKey) {
       return {
@@ -435,7 +442,7 @@ async function handleStart() {
         type: 'start',
         streamId,
         micDeviceId: settings.micDeviceId || null,
-        settings: { apiKey: settings.apiKey, model, recordOnly }
+        settings: { apiKey: settings.apiKey, model, recordOnly, mode: settings.transcribeMode || DEFAULT_TRANSCRIBE_MODE }
       });
     } catch (e) {
       result = { success: false, error: '無法聯繫錄音程序：' + e.message };
@@ -571,7 +578,7 @@ async function handleImportAudio({ files }) {
     return { success: false, error: '請至少選擇一個音檔。', state };
   }
 
-  const settings = await chrome.storage.local.get(['apiKey', 'modelName']);
+  const settings = await chrome.storage.local.get(['apiKey', 'modelName', 'transcribeMode']);
   if (!settings.apiKey) {
     return { success: false, error: '請先在小視窗的「⚙️ 設定」中輸入 Gemini API Key。', state };
   }
@@ -588,7 +595,7 @@ async function handleImportAudio({ files }) {
       target: 'offscreen',
       type: 'import-audio',
       files,
-      settings: { apiKey: settings.apiKey, model }
+      settings: { apiKey: settings.apiKey, model, mode: settings.transcribeMode || DEFAULT_TRANSCRIBE_MODE }
     });
   } catch (e) {
     result = { success: false, error: '無法聯繫處理程序：' + e.message };
@@ -626,13 +633,17 @@ async function handleRetry() {
   }
 
   // 重新讀設定：使用者可能剛改好 API Key 或模型
-  const settings = await chrome.storage.local.get(['apiKey', 'modelName']);
+  const settings = await chrome.storage.local.get(['apiKey', 'modelName', 'transcribeMode']);
   let result = null;
   try {
     result = await chrome.runtime.sendMessage({
       target: 'offscreen',
       type: 'retry',
-      settings: { apiKey: settings.apiKey, model: settings.modelName || DEFAULT_MODEL }
+      settings: {
+        apiKey: settings.apiKey,
+        model: settings.modelName || DEFAULT_MODEL,
+        mode: settings.transcribeMode || DEFAULT_TRANSCRIBE_MODE
+      }
     });
   } catch (e) { /* result 保持 null */ }
 
@@ -666,7 +677,7 @@ async function handleRetranscribe() {
     };
   }
 
-  const settings = await chrome.storage.local.get(['apiKey', 'modelName']);
+  const settings = await chrome.storage.local.get(['apiKey', 'modelName', 'transcribeMode']);
   if (!settings.apiKey) {
     return { success: false, error: '請先在「設定」中輸入 Gemini API Key。', state };
   }
@@ -677,7 +688,11 @@ async function handleRetranscribe() {
     result = await chrome.runtime.sendMessage({
       target: 'offscreen',
       type: 'retranscribe',
-      settings: { apiKey: settings.apiKey, model: settings.modelName || DEFAULT_MODEL }
+      settings: {
+        apiKey: settings.apiKey,
+        model: settings.modelName || DEFAULT_MODEL,
+        mode: settings.transcribeMode || DEFAULT_TRANSCRIBE_MODE
+      }
     });
   } catch (e) { /* result 保持 null */ }
 
@@ -692,6 +707,7 @@ async function handleRetranscribe() {
     status: 'processing',
     detail: '重新轉譯中…',
     transcript: null,
+    versions: null,
     warnings: [],
     error: null,
     canRetry: false,
@@ -948,7 +964,7 @@ chrome.downloads.onChanged.addListener((delta) => {
 // 管線完成／失敗
 // ------------------------------------------------------------
 
-async function onPipelineDone({ transcript, warnings, durationSec, recordOnly }) {
+async function onPipelineDone({ transcript, versions, warnings, durationSec, recordOnly }) {
   const finalWarnings = [...(warnings || [])];
 
   // 正常情況錄音一結束就存過了（autoSaveDone），這裡直接跳過；
@@ -966,6 +982,7 @@ async function onPipelineDone({ transcript, warnings, durationSec, recordOnly })
       durationSec: durationSec || 0,
       model: saved.modelName || DEFAULT_MODEL,
       transcript,
+      versions: versions || null,
       warnings: finalWarnings
     };
 
@@ -986,6 +1003,7 @@ async function onPipelineDone({ transcript, warnings, durationSec, recordOnly })
   await writeState({
     status: 'done',
     transcript,
+    versions: versions || null,
     warnings: finalWarnings,
     durationSec: durationSec || 0,
     detail: null,

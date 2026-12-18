@@ -72,11 +72,12 @@
     /* 收合動畫靠 max-height 過渡，所以展開值必須「大於實際內容高度」——
        它同時是 overflow: hidden 的裁切線，設太小會把區塊底部整段吃掉。
        5.4.0 加了額度面板後撐破原本的 620px，「下載除錯記錄」被裁掉看不見。
-       這裡放到 1600px 留足餘裕：值大於內容時只影響動畫速度，不影響版面。
+       這裡放到 2400px 留足餘裕：值大於內容時只影響動畫速度，不影響版面。
+       （5.8.0 加了「轉法」一整塊，從 1600 放到 2400。）
        ⚠ 之後再往設定區加東西，記得回來確認這個數字還夠。 */
     .section-body {
       margin-top: 12px; display: flex; flex-direction: column; gap: 10px;
-      max-height: 1600px; opacity: 1; overflow: hidden;
+      max-height: 2400px; opacity: 1; overflow: hidden;
       transition: max-height 0.3s ease, opacity 0.25s ease, margin-top 0.3s ease;
     }
     .section-body.collapsed { max-height: 0; opacity: 0; margin-top: 0; }
@@ -231,6 +232,10 @@
 
     .transcript-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 6px; }
     .transcript-title { font-weight: 600; font-size: 13px; color: var(--text-secondary); flex: 1; }
+    .version-tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+    .version-tabs .btn-icon.active {
+      background: var(--blue-glow); border-color: var(--border-focus); color: var(--text);
+    }
     .transcript-content {
       background: var(--bg-input); border: 1px solid var(--border); border-radius: 8px;
       padding: 13px; max-height: 300px; overflow-y: auto; font-size: 13px; line-height: 1.8;
@@ -299,7 +304,21 @@
           <input type="password" id="apiKey" placeholder="貼上你的 API Key" autocomplete="off">
         </div>
         <div class="input-group">
-          <label for="modelName">優先使用的模型</label>
+          <label for="transcribeMode">轉法</label>
+          <select id="transcribeMode">
+            <option value="both">兩個版本都轉（比哪個分人分得準）</option>
+            <option value="stt">只轉版本一：Transcribe 1</option>
+            <option value="llm">只轉版本二：一般模型</option>
+          </select>
+          <div class="hint">
+            <strong>版本一</strong>用 Google 語音轉文字專用的 Transcribe 1：分人是它內建的功能，
+            但一次只能分 15 分鐘，所以長的會議切成好幾段、每段重新編 A、B；轉出來可能是簡體字。
+            <strong>版本二</strong>用下面選的模型：照指示聽音色分人，整場的 A、B 前後一致。
+            兩個都轉，等的時間和用掉的額度大約多一倍。
+          </div>
+        </div>
+        <div class="input-group">
+          <label for="modelName">版本二優先使用的模型</label>
           <div class="mic-row">
             <select id="modelName" style="flex: 1; min-width: 0;"></select>
             <button class="btn-icon" id="refreshModelsBtn">🔄 重新偵測</button>
@@ -419,6 +438,8 @@
         <button class="btn-icon" id="copyBtn" title="複製逐字稿">📋 複製</button>
         <button class="btn-icon" id="downloadTxtBtn" title="下載成文字檔">⬇ 下載 .txt</button>
       </div>
+      <!-- 兩個版本時才顯示：按哪個分頁，下面就顯示哪一份，複製與下載也是那一份 -->
+      <div class="version-tabs hidden" id="versionTabs"></div>
       <div class="warn-list hidden" id="warnList"></div>
       <div class="transcript-content" id="transcriptContent"></div>
       <div class="feedback hidden" id="copyFeedback">✓ 已複製到剪貼簿</div>

@@ -5,7 +5,9 @@
 // 就算 service worker 被回收、popup 關掉再開，狀態也不會消失）。
 // ============================================================
 
-const DEFAULT_MODEL = 'gemini-3.7-flash';
+// 跟 background.js 的同名常數是同一個值，改動要同步
+const DEFAULT_MODEL = 'gemini-4-hydrogen';
+const DEFAULT_TRANSCRIBE_MODE = 'both';
 
 LogLib.init('popup', entries =>
   chrome.runtime.sendMessage({ target: 'background', type: 'debug-log', entries }).catch(() => {})
@@ -16,6 +18,7 @@ const el = {
   apiKey: document.getElementById('apiKey'),
   exportLogBtn: document.getElementById('exportLogBtn'),
   modelName: document.getElementById('modelName'),
+  transcribeMode: document.getElementById('transcribeMode'),
   refreshModelsBtn: document.getElementById('refreshModelsBtn'),
   micSelect: document.getElementById('micSelect'),
   micTestBtn: document.getElementById('micTestBtn'),
@@ -57,6 +60,7 @@ const el = {
   transcriptSection: document.getElementById('transcriptSection'),
   transcriptTitle: document.getElementById('transcriptTitle'),
   transcriptContent: document.getElementById('transcriptContent'),
+  versionTabs: document.getElementById('versionTabs'),
   warnList: document.getElementById('warnList'),
   copyBtn: document.getElementById('copyBtn'),
   downloadTxtBtn: document.getElementById('downloadTxtBtn'),
@@ -92,7 +96,9 @@ let recordingPaused = false;      // 目前是暫停中（status 仍是 recordin
 let recordingPausedAt = null;     // 這次暫停的開始時間（計時器停在這一刻）
 let recordingPausedMs = 0;        // 本場累計暫停毫秒
 let micTest = null;               // { stream, ctx, raf }
-let viewingText = '';             // 目前顯示中的逐字稿（複製/下載用）
+let viewingText = '';             // 目前顯示中的逐字稿（複製/下載用；兩個版本時是選中的那一份）
+let viewingVersions = null;       // 兩個版本時：[{ key, name, text }]
+let viewingVersionIdx = 0;        // 兩個版本時選中第幾份
 let viewingDate = new Date();
 let dismissArmed = false;
 let dismissTimer = null;
@@ -116,9 +122,10 @@ async function refreshState() {
 
 document.addEventListener('DOMContentLoaded', async () => {
   const settings = await chrome.storage.local.get(
-    ['apiKey', 'modelName', 'micDeviceId', 'saveRecording', 'recordOnly']
+    ['apiKey', 'modelName', 'micDeviceId', 'saveRecording', 'recordOnly', 'transcribeMode']
   );
   if (settings.apiKey) el.apiKey.value = settings.apiKey;
+  el.transcribeMode.value = settings.transcribeMode || DEFAULT_TRANSCRIBE_MODE;
   await fillModelOptions(settings.modelName, false);
   await renderQuotaPanel();
   el.saveRecording.checked = !!settings.saveRecording;
@@ -158,10 +165,17 @@ function bindEvents() {
     await chrome.storage.local.set({
       apiKey: el.apiKey.value.trim(),
       modelName: el.modelName.value || DEFAULT_MODEL,
+      transcribeMode: el.transcribeMode.value || DEFAULT_TRANSCRIBE_MODE,
       micDeviceId: el.micSelect.value || '',
       saveRecording: el.saveRecording.checked,
       recordOnly: el.recordOnly.checked
     });
+    showFeedback(el.saveFeedback);
+  });
+
+  // 轉法在錄音結束才用到，選了就存：忘了按「儲存設定」會整場照舊的轉法轉
+  el.transcribeMode.addEventListener('change', async () => {
+    await chrome.storage.local.set({ transcribeMode: el.transcribeMode.value || DEFAULT_TRANSCRIBE_MODE });
     showFeedback(el.saveFeedback);
   });
 
@@ -285,7 +299,8 @@ async function renderQuotaPanel() {
   let rows = [];
   try {
     const list = await QuotaLib.getModelList('', false);
-    rows = await QuotaLib.getSummary(list);
+    // 版本一的 transcribe-1 不在輪替清單裡，額度另外列在最前面
+    rows = await QuotaLib.getSummary([QuotaLib.STT_MODEL, ...list.filter(m => m !== QuotaLib.STT_MODEL)]);
   } catch (e) { /* 讀不到就顯示空狀態 */ }
 
   const used = rows.filter(r => r.todayUsed > 0 || r.cooldownMs > 0);
@@ -773,9 +788,11 @@ function handleDownloadTxt() {
   if (!viewingText) return;
   const d = viewingDate;
   const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
+  // 兩個版本時檔名帶「版本一／版本二」，兩份下載下來才不會撞名
+  const ver = viewingVersions ? (viewingVersions[viewingVersionIdx].key === 'stt' ? '_版本一' : '_版本二') : '';
   chrome.downloads.download({
     url: 'data:text/plain;charset=utf-8,' + encodeURIComponent('﻿' + viewingText),
-    filename: `逐字稿_${stamp}.txt`
+    filename: `逐字稿_${stamp}${ver}.txt`
   });
 }
 
@@ -805,7 +822,7 @@ async function renderHistory() {
     viewBtn.className = 'btn-icon';
     viewBtn.textContent = '檢視';
     viewBtn.addEventListener('click', () => {
-      showTranscript(item.transcript, item.warnings || [], new Date(item.date), true);
+      showTranscript(item.transcript, item.warnings || [], new Date(item.date), true, item.versions);
       // 逐字稿區塊排在歷史紀錄「上面」，不捲過去的話按了像沒反應
       el.transcriptSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
     });
@@ -898,7 +915,7 @@ function updateUI(state) {
       el.timer.textContent = '00:00:00';
       el.startBtn.disabled = false;
       el.stopBtn.disabled = true;
-      showTranscript(state.transcript || '', state.warnings || [], new Date(), false);
+      showTranscript(state.transcript || '', state.warnings || [], new Date(), false, state.versions);
       // 只錄音模式沿用同一個區塊（連「重新轉譯」都能直接用來補做），只換標題
       if (state.recordOnly) el.transcriptTitle.textContent = '🎵 錄音完成（沒有做逐字稿）';
       break;
@@ -914,16 +931,31 @@ function updateUI(state) {
   }
 }
 
-function showTranscript(text, warnings, date, isHistory) {
-  viewingText = text;
+function showTranscript(text, warnings, date, isHistory, versions) {
+  // 同一場（同一個日期）重畫時記得剛才選的是哪一份：處理中的狀態更新會一直重畫
+  // （當下這場每次重畫都傳 new Date()，所以「前一次也是當下這場」就算同一場）
+  const sameScene = isHistory
+    ? (viewingHistory && viewingDate && date && viewingDate.getTime() === date.getTime())
+    : !viewingHistory;
   viewingDate = date;
   viewingHistory = isHistory;
+  viewingVersions = Array.isArray(versions) && versions.length > 1 ? versions : null;
+  if (!sameScene || !viewingVersions || viewingVersionIdx >= viewingVersions.length) viewingVersionIdx = 0;
   el.transcriptSection.classList.remove('hidden');
   // 歷史逐字稿標上日期，才分得出現在看的是哪一場
   el.transcriptTitle.textContent = isHistory
     ? `📝 逐字稿（${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}）`
     : '📝 逐字稿';
-  el.transcriptContent.innerHTML = formatTranscript(text);
+
+  // 只有一個版本（或舊的歷史紀錄沒有 versions）就照舊顯示一份
+  if (!viewingVersions && Array.isArray(versions) && versions.length === 1) text = versions[0].text;
+  renderVersionTabs();
+  if (viewingVersions) {
+    showVersion(viewingVersionIdx);
+  } else {
+    viewingText = text;
+    el.transcriptContent.innerHTML = formatTranscript(text);
+  }
 
   el.warnList.innerHTML = '';
   el.warnList.classList.toggle('hidden', warnings.length === 0);
@@ -943,6 +975,28 @@ function showTranscript(text, warnings, date, isHistory) {
       ? `🎧 這場的錄音還留著（約 ${mins} 分鐘），可以重新轉譯`
       : '🎧 這場的錄音還留著，可以重新轉譯';
   }
+}
+
+/** 兩個版本時，在逐字稿上面放兩個分頁鈕；一個版本時整列藏起來 */
+function renderVersionTabs() {
+  el.versionTabs.innerHTML = '';
+  el.versionTabs.classList.toggle('hidden', !viewingVersions);
+  if (!viewingVersions) return;
+  viewingVersions.forEach((v, i) => {
+    const b = document.createElement('button');
+    b.className = 'btn-icon' + (i === viewingVersionIdx ? ' active' : '');
+    b.textContent = v.name;
+    b.addEventListener('click', () => showVersion(i));
+    el.versionTabs.appendChild(b);
+  });
+}
+
+function showVersion(i) {
+  viewingVersionIdx = i;
+  const v = viewingVersions[i];
+  viewingText = v.text || '';
+  el.transcriptContent.innerHTML = formatTranscript(viewingText);
+  Array.from(el.versionTabs.children).forEach((b, j) => b.classList.toggle('active', j === i));
 }
 
 /** background 的錯誤「狀態」：有放棄（二次確認）與重試/下載按鈕 */
@@ -1005,7 +1059,7 @@ function formatTranscript(text) {
   );
   html = html.replace(/【我】/g, '<span class="speaker speaker-me">【我】</span>');
   html = html.replace(
-    /【(與會者\s*[A-Za-z0-9]*)】/g,
+    /【(與會者[^】]*)】/g,   // 版本一切段時名字後面帶「（第 2 段）」
     '<span class="speaker speaker-other">【$1】</span>'
   );
   html = html.replace(/\n/g, '<br>');

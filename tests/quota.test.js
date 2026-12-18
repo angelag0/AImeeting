@@ -68,6 +68,32 @@ console.log('== models.list 過濾：只留能做音訊轉錄的 flash 家族 ==
 }
 
 // ------------------------------------------------------------
+console.log('== 5.8：Gemini 4 只收 hydrogen、transcribe-1 不進輪替 ==');
+{
+  const resp = {
+    models: [
+      { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-4-carbon', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-4-neon', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-transcribe-1', supportedGenerationMethods: ['generateContent'] },
+      { name: 'models/gemini-4-live', supportedGenerationMethods: ['bidiGenerateContent'] }
+    ]
+  };
+  const list = QuotaLib.filterUsableModels(resp);
+  assert(list.includes('gemini-4-hydrogen'), '4 Hydrogen 收進清單（免費層能用）');
+  assert(!list.includes('gemini-4-carbon') && !list.includes('gemini-4-neon'), 'carbon、neon 不收（免費層不給）');
+  assert(!list.includes('gemini-transcribe-1'), 'transcribe-1 不進輪替（送法不同，版本一專用）');
+  assert(list[0] === 'gemini-4-hydrogen', '4 Hydrogen 排在 3.8 Flash 前面');
+  assert(QuotaLib.FALLBACK_MODELS[0] === 'gemini-4-hydrogen', '後備清單第一順位是 4 Hydrogen');
+  assert(!QuotaLib.FALLBACK_MODELS.includes('gemini-3.7-flash'), '後備清單不再有已不能選的 3.7 Flash');
+  assert(QuotaLib.defaultRpm('gemini-transcribe-1') === 30, 'transcribe-1 每分鐘 30 次');
+  assert(QuotaLib.displayName('gemini-4-hydrogen') === '4 Hydrogen', `顯示名稱 4 Hydrogen（實際 ${QuotaLib.displayName('gemini-4-hydrogen')}）`);
+  assert(QuotaLib.displayName('gemini-transcribe-1') === 'Transcribe 1', `顯示名稱 Transcribe 1（實際 ${QuotaLib.displayName('gemini-transcribe-1')}）`);
+  assert(QuotaLib.displayName('gemini-3.8-flash') === '3.8 Flash', '舊的顯示名稱不受影響');
+}
+
+// ------------------------------------------------------------
 console.log('== 顯示名稱與第一順位 ==');
 {
   assert(QuotaLib.displayName('gemini-3.7-flash') === '3.7 Flash', 'gemini-3.7-flash → 3.7 Flash');

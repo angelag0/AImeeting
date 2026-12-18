@@ -17,7 +17,7 @@ Meet、Teams 網頁版、YouTube 都一樣。只擋 `chrome://` 之類真的錄�
 | `offscreen.js` | 總指揮：錄音、轉檔、VAD 剪靜音、上傳、轉錄、合併全在這裡（offscreen document 不受 SW 30 秒閒置回收影響） |
 | `lib/recorder.js` | 雙軌分段錄音引擎（10 分鐘一段、斷線補靜音、麥克風監測、暫停／繼續） |
 | `lib/audio.js` | webm→PCM/WAV 轉檔、VAD 靜音偵測（純函式可 Node 測） |
-| `lib/gemini.js` | Gemini Files API 上傳 + generateContent、錯誤分流、依模型的 RPM 節流、提示詞 |
+| `lib/gemini.js` | Gemini Files API 上傳 + generateContent、錯誤分流、依模型的 RPM 節流、提示詞；語音轉文字專用模型（transcribe-1）另一條送法 `transcribeUnitStt`＋`sttToLines` |
 | `lib/quota.js` | 額度帳本與模型輪替：models.list 動態清單、RPM/RPD 自算、撞牆換模型、冷卻記憶（純函式可 Node 測） |
 | `lib/merge.js` | 逐字稿解析、時間戳還原（cutMap）、雙軌合併（純函式可 Node 測） |
 | `lib/logger.js` | 跨情境除錯記錄（storage.local 環形緩衝，popup 一鍵匯出） |
@@ -76,6 +76,10 @@ for f in *.js lib/*.js tests/*.js; do node --check "$f"; done   # 語法檢查
 - 註解風格沿用現有檔案：檔頭「職責清單」區塊註解＋關鍵決策寫 why（不寫 what）。
 - 預設模型集中在 `DEFAULT_MODEL` 常數（`background.js` 與 `popup.js` 各一份，改動要同步），
   但它只是**第一順位**——實際用哪個由 `lib/quota.js` 的輪替決定。
+- **5.8 起一場轉兩個版本**（`offscreen.js` 的 `VARIANTS`，設定 `transcribeMode`：both／stt／llm）：
+  版本一＝`gemini-transcribe-1`（不收提示詞、只分得了 15 分鐘內，「其他與會者」切 ≤14 分鐘；失敗不換模型），
+  版本二＝提示詞＋輪替。每個 unit 帶 `variant`；一個版本失敗不擋另一個，轉好的先交（`partialDone`），
+  「重新轉譯」只補沒轉完的版本。完成訊息帶 `versions: [{key,name,text}]`，`transcript` 是兩份接起來的舊欄位。
 - **絕對不要用 `-latest` 之類的別名當模型名**：Google 會偷偷改它的指向，2026-08-13
   就這樣把使用者推到免費額度只有 20 的新模型上（見 CHANGELOG 5.4.0）。要「自動跟上
   最新版」請用 `QuotaLib.getModelList()` 動態取清單。
