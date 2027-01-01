@@ -211,5 +211,58 @@ const GeminiLib = require(path.join(__dirname, '..', 'lib', 'gemini.js'));
   assert(GeminiLib.buildThinkingConfig('gemini-3.8-flash').thinkingLevel === 'minimal', '3.x 照舊用 minimal');
 }
 
+// ------------------------------------------------------------
+console.log('== 5.8.1：回空白換下一個模型 ==');
+{
+  const grab = (data) => {
+    try { return { ok: GeminiLib.extractTranscript(data) }; } catch (e) { return { err: e }; }
+  };
+  const cand = (finishReason, parts) => ({ candidates: [{ finishReason, content: parts ? { parts } : {} }] });
+
+  const good = grab(cand('STOP', [{ text: '[0:01] 有字' }]));
+  assert(good.ok && good.ok.text === '[0:01] 有字' && good.ok.truncated === false, '有字照常回傳');
+  const cut = grab(cand('MAX_TOKENS', [{ text: '[0:01] 有字' }]));
+  assert(cut.ok && cut.ok.truncated === true, '有字但達輸出上限：照常回傳、標成截斷');
+
+  const space = grab(cand('STOP', [{ text: ' \n ' }])).err;
+  assert(space && space.blank && space.quiet && !space.refused, '只有空白：帶 blank，算正常講完沒有字');
+  const noParts = grab(cand('STOP')).err;
+  assert(noParts && noParts.blank && noParts.quiet, '正常結束但沒有 parts：同樣是 blank');
+  const spent = grab(cand('MAX_TOKENS')).err;
+  assert(spent && spent.blank && !spent.quiet, '達輸出上限又沒有字：blank，但不能當成沒人說話');
+  const nothing = grab({}).err;
+  assert(nothing && nothing.blank && !nothing.quiet, '連候選回應都沒有：blank，但不能當成沒人說話');
+  const safety = grab(cand('SAFETY')).err;
+  assert(safety && safety.blank && safety.refused && !safety.quiet, '安全過濾拒絕：blank 加 refused');
+  const blocked = grab({ promptFeedback: { blockReason: 'SAFETY' } }).err;
+  assert(blocked && blocked.blank && blocked.refused, '整個請求被擋（promptFeedback）：也是拒絕');
+
+  assert(GeminiLib.shouldSwitchModel(space) && GeminiLib.shouldSwitchModel(safety), '空白與拒絕都換下一個模型');
+  assert(GeminiLib.shouldSwitchModel({ status: 429 }) && GeminiLib.shouldSwitchModel({ status: 503 })
+    && GeminiLib.shouldSwitchModel({ status: 404, apiMessage: 'models/x is not found' }), '429、503、模型停用照舊換');
+  assert(!GeminiLib.shouldSwitchModel({ status: 400 }) && !GeminiLib.shouldSwitchModel({ isNetwork: true }),
+    '其他錯誤照舊不換');
+  let sttErr = null;
+  try { GeminiLib.sttToLines({ candidates: [] }, {}); } catch (e) { sttErr = e; }
+  assert(sttErr && !GeminiLib.shouldSwitchModel(sttErr), '語音轉文字專用模型沒有下一個可換，不標 blank');
+
+  const q = { quiet: true, refused: false };
+  assert(GeminiLib.judgeBlank([q, q], 0) === 'empty', '另一個版本也沒聽到字：收成空的逐字稿');
+  assert(GeminiLib.judgeBlank([q, q], null) === 'unsure', '沒有另一個版本可對：收下但要提醒');
+  assert(GeminiLib.judgeBlank([q], 3) === 'unsure', '另一個版本只聽到幾個字（可能是雜音）：收下但要提醒');
+  assert(GeminiLib.judgeBlank([q, q], 200) === 'failed', '另一個版本聽到一大段話：算失敗');
+  assert(GeminiLib.judgeBlank([q, { quiet: false, refused: true }], 0) === 'failed', '有模型拒絕處理：算失敗');
+  assert(GeminiLib.judgeBlank([{ quiet: false, refused: false }], 0) === 'failed', '沒有一個是正常講完：算失敗');
+
+  const heard = [
+    { offsetSec: 0, text: '[0:10]【與會者 A】一二三\n[5:00]【與會者 B】四五' },
+    { offsetSec: 600, text: '[0:10]【與會者 A】六七八九' }
+  ];
+  assert(MergeLib.charsHeardBetween(heard, 0, 300) === 3, '只數範圍內的字（結尾那一秒不算）');
+  assert(MergeLib.charsHeardBetween(heard, 300, 700) === 6, '跨單位時加上各自的起點');
+  assert(MergeLib.charsHeardBetween([{ offsetSec: 0, text: '沒有時間戳' }], 100, 200) === 5, '沒有時間戳的整份算進去');
+  assert(MergeLib.charsHeardBetween([{ offsetSec: 0, text: '' }], 0, 100) === 0, '空的逐字稿是 0 個字');
+}
+
 console.log(failures === 0 ? '\n全部通過 ✅' : `\n${failures} 項失敗 ❌`);
 process.exit(failures === 0 ? 0 : 1);

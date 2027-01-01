@@ -637,6 +637,7 @@ function buildUnits() {
           unitIndex: i,
           unitCount: groups.length,
           offsetSec: offsetSamples / SR,   // 濃縮座標；合併時經 cutMap 還原
+          lengthSec: gSamples / SR,        // 濃縮座標的長度；跟另一個版本對同一段時用
           cutMap,
           wavBlob: AudioLib.buildWavBlob(g.flatMap(p => p.pcmParts), gSamples),
           status: 'pending',   // pending | done | failed
@@ -645,6 +646,7 @@ function buildUnits() {
           text: null,
           truncated: false,
           model: null,         // 實際轉這一段的模型（版本二可能換成 flash 接手）
+          blankUnsure: false,  // 模型都回空白、當成沒人說話收下，但沒有別的佐證（完成時提醒）
           error: null
         });
         offsetSamples += gSamples;
@@ -728,7 +730,22 @@ function buildAllBlockedMessage(blocked) {
 }
 
 /**
+ * 另一個版本在同一軌、同一段時間聽到幾個字。
+ * 沒有另一個版本、或它這一段沒轉成而且沒聽到字 → null（無從對照）。
+ */
+function heardByOtherVariant(u) {
+  const end = u.offsetSec + u.lengthSec;
+  const others = units.filter(x => x.variant !== u.variant && x.track === u.track
+    && x.offsetSec < end && x.offsetSec + x.lengthSec > u.offsetSec);
+  const chars = MergeLib.charsHeardBetween(others.filter(x => x.status === 'done'), u.offsetSec, end);
+  if (chars === 0 && (!others.length || others.some(x => x.status !== 'done'))) return null;
+  return chars;
+}
+
+/**
  * 轉錄一個音訊單位——撞牆就換模型，絕不空等。
+ * 模型回空白（或拒絕處理）也換下一個；都問完還是空白，才由 judgeBlank 判斷
+ * 是真的沒人說話（收成空的逐字稿）還是轉失敗。
  *
  * 每個模型有各自獨立的額度桶，所以 429／503 時「換一個模型立刻重送」
  * 幾乎總是比「等同一個模型恢復」快，而且不會重複燒同一份額度。
@@ -758,7 +775,22 @@ async function transcribeWithFallback(u, stepNo, stepName) {
     : null;
 
   const exhausted = [];   // 這一段已經試過而且撞牆的模型
+  const blanks = [];      // 其中回空白的那幾次 { model, quiet, refused }
   let lastErr = null;
+
+  /** 沒有模型可問了：判斷得出「沒人說話」就回空的逐字稿，否則回 null（照舊丟錯） */
+  const settleBlank = () => {
+    if (!blanks.length) return null;
+    const verdict = GeminiLib.judgeBlank(blanks, heardByOtherVariant(u));
+    LogLib.warn(`${stepName}：${blanks.length} 個模型回空白，判斷為 ${verdict}`);
+    if (verdict === 'failed') return null;
+    return {
+      text: '',
+      truncated: false,
+      model: blanks.find(b => b.quiet).model,
+      blankUnsure: verdict === 'unsure'
+    };
+  };
 
   while (true) {
     const state = await QuotaLib.load();
@@ -767,6 +799,8 @@ async function transcribeWithFallback(u, stepNo, stepName) {
     // 全部試完就收手。這個守衛不能省：pickModel 收到空陣列會退回內建後備清單，
     // 少了它會變成無限重試已經撞過牆的模型。
     if (!remaining.length) {
+      const settled = settleBlank();
+      if (settled) return settled;
       throw lastErr || new Error('沒有可用的模型。');
     }
 
@@ -780,6 +814,8 @@ async function transcribeWithFallback(u, stepNo, stepName) {
         await sleepMs(pick.waitMs);
         continue;
       }
+      const settled = settleBlank();
+      if (settled) return settled;
       throw lastErr || new Error(buildAllBlockedMessage(pick.blocked));
     }
 
@@ -809,14 +845,21 @@ async function transcribeWithFallback(u, stepNo, stepName) {
       await QuotaLib.recordCall(model, e.status || 0);
       if (!GeminiLib.shouldSwitchModel(e)) throw e;
 
-      const s = await QuotaLib.load();
-      QuotaLib.learnFromFailure(s, model, e.status, Date.now());
-      await QuotaLib.save(s);
+      let why;
+      if (e.blank) {
+        // 模型本身好好的，只是這一段沒轉出來：不進冷卻、不記成額度用完，下一段照樣先問它
+        blanks.push({ model, quiet: e.quiet, refused: e.refused });
+        why = e.refused ? '拒絕處理' : '回空白';
+      } else {
+        const s = await QuotaLib.load();
+        QuotaLib.learnFromFailure(s, model, e.status, Date.now());
+        await QuotaLib.save(s);
+        why = e.status === 429 ? '額度用完' : (e.status === 404 ? '已被停用' : '忙碌中');
+      }
 
       exhausted.push(model);
       lastErr = e;
-      const why = e.status === 429 ? '額度用完' : (e.status === 404 ? '已被停用' : '忙碌中');
-      LogLib.warn(`${QuotaLib.displayName(model)} ${why}（HTTP ${e.status}），改用下一個模型`);
+      LogLib.warn(`${QuotaLib.displayName(model)} ${why}${e.status ? `（HTTP ${e.status}）` : ''}，改用下一個模型`);
       progress(`${stepNo}${stepName}：${QuotaLib.displayName(model)}${why}，換下一個模型…`);
     }
   }
@@ -870,6 +913,7 @@ async function runPipelineInner() {
         u.text = text;
         u.truncated = !!result.truncated;
         u.model = result.model || null;
+        u.blankUnsure = !!result.blankUnsure;
         u.status = 'done';
         u.error = null;
         // 只記長度與人數，不記內文（除錯記錄要能放心傳回來）
@@ -951,6 +995,12 @@ async function finishSuccess() {
 
     if (vUnits.some(u => u.truncated)) {
       warnings.push(`${tag}部分段落的逐字稿達到模型輸出上限，結尾可能被截斷。`);
+    }
+    const unsure = vUnits.filter(u => u.blankUnsure).map(u =>
+      `「${u.track === 'me' ? '你的聲音' : '其他與會者'}」${u.unitCount > 1 ? `第 ${u.unitIndex + 1} 段` : ''}`);
+    if (unsure.length) {
+      warnings.push(`${tag}${unsure.join('、')}沒有轉出任何字，已當成沒有人說話。`
+        + '如果那時候有人說話，按下面的「🔄 重新轉譯」再試一次。');
     }
     if (merged.fallbackCount > 0) {
       warnings.push(`${tag}有 ${merged.fallbackCount} 段逐字稿無法解析時間戳，已以原文照錄附在結尾。`);
